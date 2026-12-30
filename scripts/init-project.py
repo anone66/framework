@@ -1,24 +1,22 @@
 #!/usr/bin/env python3
 """
-Personal AI-Dev Framework 项目接入与四端适配同步脚本（零第三方依赖，仅用 Python 标准库）。
+Personal AI-Dev Framework v1.1 项目接入与按工具编译同步脚本（零第三方依赖，仅用 Python 标准库）。
 
-功能：
-1. 初始化模式（默认）：
-   - 在目标项目安全补齐 project-profile.yaml 与 docs/{domain,adr,features,changes,bugfixes,retro}
-   - 不覆盖目标项目已有业务文档，保证老项目零破坏接入
-2. 同步模式（--sync 或初始化后自动执行）：
-   - 读取目标项目 project-profile.yaml
-   - 生成/刷新跨四端统一的薄入口文件：
-     * AGENTS.md（通用标准：Antigravity / Codex / 通用 Agent）
-     * CLAUDE.md（Claude Code 薄指针，指向 AGENTS.md）
-     * .cursor/rules/00-ai-framework.mdc（Cursor alwaysApply 薄指针）
+核心设计（v1.1）：
+1. 工具四选一或任意多选（antigravity / claude / codex / cursor），互不混杂，不污染未选工具的目录。
+2. 零运行时外链：按 project-profile.yaml 将裁剪后的核心纪律、阶段工作流、前后端编码规范直接编译进目标项目原生目录。
+3. 业务本质自动注入：同步时自动从目标项目 docs/domain/ 提炼核心业务词汇与不变量摘要内联进常驻入口。
+4. 前后端同仓/单仓/多仓全兼容：
+   - Cursor: .cursor/rules/（00 常驻 + 10/20 按前后端 globs 自动触发 + 31~34 按阶段语义触发）
+   - Claude Code: CLAUDE.md + .claude/rules/（按前后端 paths 自动触发）+ .claude/skills/
+   - Antigravity / Codex: AGENTS.md + .agents/skills/ + 前后端同仓子目录级 AGENTS.md
+5. 安全清理：取消某个工具或 Pack 后，--sync 自动清理带托管标记的过期文件，绝不误删业务代码与手工文档。
 """
 
 from __future__ import annotations
 
 import argparse
 import os
-import re
 import shutil
 import sys
 from pathlib import Path
@@ -27,7 +25,28 @@ from typing import Any
 
 FRAMEWORK_ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE_ROOT = FRAMEWORK_ROOT / "project-template"
+CORE_ROOT = FRAMEWORK_ROOT / "core"
 PACKS_ROOT = FRAMEWORK_ROOT / "packs"
+
+VALID_TOOLS = ("antigravity", "claude", "codex", "cursor")
+VALID_LAYOUTS = ("fullstack", "backend-only", "frontend-only", "multi-repo")
+
+MANAGED_MARKER = "<!-- managed-by: personal-ai-dev-framework v1.1 (请勿直接手改，修改 project-profile.yaml / docs 后运行 --sync) -->"
+MANAGED_DETECT_TOKEN = "managed-by: personal-ai-dev-framework"
+
+NJA_BACKEND_SUBMODULES = {
+    "java-core",
+    "java-base",
+    "java-flow",
+    "java-todo",
+    "java-message",
+    "java-fs",
+    "java-print",
+    "java-security",
+    "java-ai",
+    "liquibase",
+}
+NJA_FRONTEND_SUBMODULES = {"vue2-ui"}
 
 
 def available_packs() -> list[str]:
@@ -37,6 +56,10 @@ def available_packs() -> list[str]:
         p.name for p in PACKS_ROOT.iterdir()
         if p.is_dir() and (p / "pack.yaml").exists()
     )
+
+
+def read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8").strip()
 
 
 def strip_comment_and_quotes(raw: str) -> str:
@@ -59,9 +82,11 @@ def parse_profile(profile_path: Path) -> dict[str, Any]:
         "project": {
             "name": profile_path.parent.name,
             "type": "legacy",
+            "layout": "fullstack",
             "backend_path": "",
             "frontend_path": "",
         },
+        "enabled_tools": [],
         "enabled_packs": [],
         "disabled_features": [],
         "pack_options": {},
@@ -71,6 +96,8 @@ def parse_profile(profile_path: Path) -> dict[str, Any]:
     section: str | None = None
     current_pack: str | None = None
     current_pack_list_key: str | None = None
+
+    list_sections = ("enabled_tools", "enabled_packs", "disabled_features")
 
     for line in lines:
         stripped = line.strip()
@@ -89,11 +116,10 @@ def parse_profile(profile_path: Path) -> dict[str, Any]:
                 if key == "framework_root" and val:
                     data["framework_root"] = val
                     section = None
-                elif key in ("project", "enabled_packs", "disabled_features", "pack_options"):
+                elif key in ("project", "pack_options", *list_sections):
                     section = key
-                    if val == "[]":
-                        if key in ("enabled_packs", "disabled_features"):
-                            data[key] = []
+                    if val == "[]" and key in list_sections:
+                        data[key] = []
                 else:
                     section = None
             continue
@@ -101,7 +127,7 @@ def parse_profile(profile_path: Path) -> dict[str, Any]:
         if section == "project" and indent >= 2 and ":" in stripped:
             key, val = stripped.split(":", 1)
             data["project"][key.strip()] = strip_comment_and_quotes(val)
-        elif section in ("enabled_packs", "disabled_features") and stripped.startswith("- "):
+        elif section in list_sections and stripped.startswith("- "):
             item = strip_comment_and_quotes(stripped[2:])
             if item:
                 data[section].append(item)
@@ -128,28 +154,84 @@ def parse_profile(profile_path: Path) -> dict[str, Any]:
     return data
 
 
-def copy_template_skeleton(target: Path, project_name: str, project_type: str, packs: list[str], force: bool) -> list[str]:
+def detect_layout_and_paths(
+    target: Path,
+    layout_arg: str | None,
+    backend_arg: str | None,
+    frontend_arg: str | None,
+    chosen_packs: list[str],
+) -> tuple[str, str, str]:
+    """智能推导项目结构与前后端路径，支持前后端同仓、纯后端、纯前端和多仓。"""
+    backend_path = backend_arg if backend_arg is not None else ""
+    frontend_path = frontend_arg if frontend_arg is not None else ""
+
+    if layout_arg:
+        layout = layout_arg
+    elif backend_path and frontend_path:
+        layout = "multi-repo" if (backend_path.startswith("..") or frontend_path.startswith("..") or Path(backend_path).is_absolute() or Path(frontend_path).is_absolute()) else "fullstack"
+    elif backend_path:
+        layout = "backend-only"
+    elif frontend_path:
+        layout = "frontend-only"
+    else:
+        # 自动探测目标目录结构
+        detected_be = next((d for d in ("backend", "server", "api", "service") if (target / d).is_dir()), "")
+        detected_fe = next((d for d in ("frontend", "web", "ui", "client", "app") if (target / d).is_dir()), "")
+        if detected_be and detected_fe:
+            layout, backend_path, frontend_path = "fullstack", detected_be, detected_fe
+        elif chosen_packs and set(chosen_packs) <= {"springboot-mp", "verify-loop"} and "springboot-mp" in chosen_packs:
+            layout, backend_path, frontend_path = "backend-only", ".", ""
+        elif chosen_packs and set(chosen_packs) <= {"vue3-ep", "verify-loop"} and "vue3-ep" in chosen_packs:
+            layout, backend_path, frontend_path = "frontend-only", "", "."
+        else:
+            layout = "fullstack"
+
+    # 补全默认路径
+    if layout == "backend-only" and not backend_path:
+        backend_path = "."
+    elif layout == "frontend-only" and not frontend_path:
+        frontend_path = "."
+    elif layout == "fullstack":
+        if not backend_path:
+            backend_path = next((d for d in ("backend", "server", "api") if (target / d).is_dir()), "backend")
+        if not frontend_path:
+            frontend_path = next((d for d in ("frontend", "web", "ui", "client") if (target / d).is_dir()), "frontend")
+
+    return layout, backend_path, frontend_path
+
+
+def copy_template_skeleton(
+    target: Path,
+    project_name: str,
+    project_type: str,
+    layout: str,
+    backend_path: str,
+    frontend_path: str,
+    tools: list[str],
+    packs: list[str],
+    force: bool,
+) -> list[str]:
     created: list[str] = []
     target.mkdir(parents=True, exist_ok=True)
 
-    # 1. project-profile.yaml
     profile_dest = target / "project-profile.yaml"
     if force or not profile_dest.exists():
         tpl = (TEMPLATE_ROOT / "project-profile.yaml").read_text(encoding="utf-8")
-        if packs:
-            packs_yaml = "\n".join(f"  - {p}" for p in packs)
-        else:
-            packs_yaml = "  # - springboot-mp"
+        tools_yaml = "\n".join(f"  - {t}" for t in tools)
+        packs_yaml = "\n".join(f"  - {p}" for p in packs) if packs else "  # - springboot-mp"
         content = (
             tpl.replace("{{FRAMEWORK_ROOT}}", str(FRAMEWORK_ROOT))
             .replace("{{PROJECT_NAME}}", project_name)
             .replace("{{PROJECT_TYPE}}", project_type)
+            .replace("{{PROJECT_LAYOUT}}", layout)
+            .replace("{{BACKEND_PATH}}", backend_path)
+            .replace("{{FRONTEND_PATH}}", frontend_path)
+            .replace("{{ENABLED_TOOLS_YAML}}", tools_yaml)
             .replace("{{ENABLED_PACKS_YAML}}", packs_yaml)
         )
         profile_dest.write_text(content, encoding="utf-8")
         created.append(str(profile_dest.relative_to(target)))
 
-    # 2. docs/ skeleton (never overwrite existing project docs unless --force)
     docs_src = TEMPLATE_ROOT / "docs"
     for src_file in sorted(docs_src.rglob("*")):
         if src_file.is_dir():
@@ -164,140 +246,590 @@ def copy_template_skeleton(target: Path, project_name: str, project_type: str, p
     return created
 
 
-def render_agents_md(profile: dict[str, Any]) -> str:
-    fw_root = Path(profile["framework_root"])
+def is_placeholder_line(line: str) -> bool:
+    s = line.strip()
+    if not s:
+        return True
+    markers = ("_示例", "_（待补充", "待补充：", "示例：")
+    return any(m in s for m in markers)
+
+
+def extract_domain_digest(target: Path, max_lines: int = 45) -> str:
+    """从目标项目 docs/domain/ 抽取真实业务不变量与术语摘要，自动内联进常驻入口。"""
+    domain_dir = target / "docs" / "domain"
+    extracted: list[str] = []
+
+    inv_path = domain_dir / "invariants.md"
+    if inv_path.exists():
+        inv_items = [
+            line.strip()
+            for line in inv_path.read_text(encoding="utf-8").splitlines()
+            if line.strip().startswith("- ") and not is_placeholder_line(line)
+        ]
+        if inv_items:
+            extracted.append("### 核心业务不变量与历史兼容红线（摘自 `docs/domain/invariants.md`）")
+            extracted.extend(inv_items[:25])
+
+    gloss_path = domain_dir / "glossary.md"
+    if gloss_path.exists():
+        gloss_rows = []
+        for line in gloss_path.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if not s.startswith("|") or s.startswith("| 业务术语") or s.startswith("| :---"):
+                continue
+            if is_placeholder_line(s):
+                continue
+            gloss_rows.append(s)
+        if gloss_rows:
+            if extracted:
+                extracted.append("")
+            extracted.append("### 核心领域术语速览（摘自 `docs/domain/glossary.md`）")
+            extracted.append("| 业务术语 | 精确含义 | 对应实体 / 表 / 模块 | 常见误解或区分点 |")
+            extracted.append("| :--- | :--- | :--- | :--- |")
+            extracted.extend(gloss_rows[:15])
+
+    if not extracted:
+        return (
+            "> 当前 `docs/domain/` 尚未填充真实业务内容（冷启动阶段）。\n"
+            "> 首次介入任务时，请先扫描核心入口与业务实体，起草薄版 `docs/domain/glossary.md`、`invariants.md`、`journeys.md` 交给人确认；"
+            "之后每次更新 `docs/domain/` 并运行 `--sync`，业务精华会自动内联至此。"
+        )
+
+    if len(extracted) > max_lines:
+        extracted = extracted[:max_lines] + ["", "> _（摘要已截断，完整内容请查阅 `docs/domain/`）_"]
+
+    return "\n".join(extracted)
+
+
+def extract_custom_standards(doc_path: Path) -> str:
+    """读取项目自有 docs/standards/{backend,frontend}-common.md 中的真实有效内容（过滤纯示例行）。"""
+    if not doc_path.exists():
+        return ""
+    raw_lines = doc_path.read_text(encoding="utf-8").splitlines()
+    meaningful_non_template = [
+        l for l in raw_lines
+        if (l.strip().startswith("- ") or (l.strip().startswith("|") and not l.strip().startswith("| :---") and not l.strip().startswith("| 依赖") and not l.strip().startswith("| 类") and not l.strip().startswith("| 组件") and not l.strip().startswith("| 名称")))
+        and not is_placeholder_line(l)
+    ]
+    if not meaningful_non_template:
+        return ""
+    # 去掉顶层 H1 与提示引用块，保留正文
+    body_lines = []
+    for l in raw_lines:
+        if l.startswith("# "):
+            continue
+        if l.startswith("> "):
+            continue
+        if is_placeholder_line(l) and (l.strip().startswith("- ") or l.strip().startswith("|")):
+            continue
+        body_lines.append(l)
+    return "\n".join(body_lines).strip()
+
+
+def has_backend_scope(profile: dict[str, Any], target: Path) -> bool:
+    layout = profile["project"].get("layout", "fullstack")
+    if layout == "frontend-only":
+        return False
+    packs = set(profile["enabled_packs"])
+    nja_subs = set(profile["pack_options"].get("nja-core", {}).get("enabled_submodules", []))
+    if "springboot-mp" in packs:
+        return True
+    if "nja-core" in packs and (not nja_subs or bool(nja_subs & NJA_BACKEND_SUBMODULES)):
+        return True
+    if profile["project"].get("backend_path"):
+        return True
+    if extract_custom_standards(target / "docs" / "standards" / "backend-common.md"):
+        return True
+    return False
+
+
+def has_frontend_scope(profile: dict[str, Any], target: Path) -> bool:
+    layout = profile["project"].get("layout", "fullstack")
+    if layout == "backend-only":
+        return False
+    packs = set(profile["enabled_packs"])
+    nja_subs = set(profile["pack_options"].get("nja-core", {}).get("enabled_submodules", []))
+    if "vue3-ep" in packs:
+        return True
+    if "nja-core" in packs and ("vue2-ui" in nja_subs):
+        return True
+    if profile["project"].get("frontend_path"):
+        return True
+    if extract_custom_standards(target / "docs" / "standards" / "frontend-common.md"):
+        return True
+    return False
+
+
+def build_globs(subpath: str, patterns: list[str]) -> list[str]:
+    p = (subpath or "").strip().strip("/")
+    if not p or p == "." or p.startswith("..") or Path(p).is_absolute():
+        return patterns
+    return [f"{p}/{pat}" for pat in patterns]
+
+
+def is_in_repo_subdir(target: Path, rel_path: str) -> Path | None:
+    """判断路径是否为目标仓库内部存在的子目录（非根目录 .，非外部路径）。"""
+    p = (rel_path or "").strip().strip("/")
+    if not p or p == "." or p.startswith("..") or Path(p).is_absolute():
+        return None
+    candidate = (target / p).resolve()
+    try:
+        candidate.relative_to(target.resolve())
+    except ValueError:
+        return None
+    return candidate if candidate.is_dir() else None
+
+
+def render_backend_standards_body(profile: dict[str, Any], target: Path) -> str:
+    packs = profile["enabled_packs"]
+    pack_opts = profile["pack_options"]
+    sections: list[str] = [
+        f"# {profile['project']['name']} — 后端编码规范（公共方法 / 公共 Jar / 安全红线）",
+        "",
+        "> 编码阶段最高纪律：写后端代码前，**优先复用本项目已有的公共 Jar 依赖、公共工具方法与基础基类**，禁止重复造轮子或凭空假设未实现能力。",
+        "",
+    ]
+
+    if "nja-core" in packs:
+        nja_opts = pack_opts.get("nja-core", {})
+        docs_root = nja_opts.get("docs_root", ".cursor")
+        enabled_subs = [s for s in nja_opts.get("enabled_submodules", []) if s in NJA_BACKEND_SUBMODULES]
+        if not nja_opts.get("enabled_submodules") or enabled_subs:
+            sub_str = ", ".join(f"`{s}`" for s in enabled_subs) if enabled_subs else "（请在 project-profile.yaml 中明确勾选）"
+            sections.append("## 1. NJA 底层平台后端规范（已裁剪）")
+            sections.append(f"- **底层文档根路径**：`{docs_root}`")
+            sections.append(f"- **本项目仅启用后端子模块**：{sub_str}（未勾选模块严禁引入或检查）")
+            sections.append("")
+            sections.append(read_text(PACKS_ROOT / "nja-core" / "backend-rules.md").replace("<docs_root>", docs_root))
+            sections.append("")
+
+    if "springboot-mp" in packs:
+        sections.append("## 2. Spring Boot + MyBatis-Plus 工程与安全规范")
+        sections.append(read_text(PACKS_ROOT / "springboot-mp" / "rules.md"))
+        sections.append("")
+
+    custom_be = extract_custom_standards(target / "docs" / "standards" / "backend-common.md")
+    sections.append("## 3. 本项目后端公共 Jar、公共方法与特殊约束")
+    if custom_be:
+        sections.append(custom_be)
+    else:
+        sections.append("- 请在 `docs/standards/backend-common.md` 登记本项目自有的公共 Jar、工具类与基类，并执行 `--sync` 自动内联至此。")
+        sections.append("- 编写新工具类或引入新依赖前，务必先搜索项目 `pom.xml` / `build.gradle` 与 `common` 模块确认是否已有现成能力。")
+    sections.append("")
+
+    return "\n".join(sections).strip() + "\n"
+
+
+def render_frontend_standards_body(profile: dict[str, Any], target: Path) -> str:
+    packs = profile["enabled_packs"]
+    pack_opts = profile["pack_options"]
+    sections: list[str] = [
+        f"# {profile['project']['name']} — 前端编码规范（公共组件 / 通用封装 / 安全红线）",
+        "",
+        "> 编码阶段最高纪律：写前端页面前，**优先复用架构和项目提供的公共组件、Composables/Hooks 与请求/字典封装**，禁止手写重复造轮子或从老页面拷贝排除项组件。",
+        "",
+    ]
+
+    if "nja-core" in packs:
+        nja_opts = pack_opts.get("nja-core", {})
+        docs_root = nja_opts.get("docs_root", ".cursor")
+        enabled_subs = set(nja_opts.get("enabled_submodules", []))
+        if "vue2-ui" in enabled_subs:
+            sections.append("## 1. NJA 前端公共组件规范（vue2-ui 已启用）")
+            sections.append(f"- **底层文档根路径**：`{docs_root}`")
+            sections.append("")
+            sections.append(read_text(PACKS_ROOT / "nja-core" / "frontend-rules.md").replace("<docs_root>", docs_root))
+            sections.append("")
+
+    if "vue3-ep" in packs:
+        sections.append("## 2. Vue 3 + Element Plus 前端工程规范")
+        sections.append(read_text(PACKS_ROOT / "vue3-ep" / "rules.md"))
+        sections.append("")
+
+    custom_fe = extract_custom_standards(target / "docs" / "standards" / "frontend-common.md")
+    sections.append("## 3. 本项目前端公共组件与通用封装")
+    if custom_fe:
+        sections.append(custom_fe)
+    else:
+        sections.append("- 请在 `docs/standards/frontend-common.md` 登记本项目自有的公共组件（表格/表单/弹窗/字典/请求封装），并执行 `--sync` 自动内联至此。")
+        sections.append("- 新建组件前，务必先检索项目 `components/`、`composables/`、`utils/` 确认已有公共组件与方法。")
+    sections.append("")
+
+    return "\n".join(sections).strip() + "\n"
+
+
+def render_core_body(
+    profile: dict[str, Any],
+    target: Path,
+    tool_kind: str,
+    local_nav_lines: list[str],
+) -> str:
+    """生成自包含、零外链的常驻核心规范（内联协作总纲 + 分级卡点 + 业务本质摘要 + 禁用项）。"""
     proj = profile["project"]
-    enabled_packs: list[str] = profile["enabled_packs"]
-    disabled_features: list[str] = profile["disabled_features"]
-    pack_options: dict[str, Any] = profile["pack_options"]
+    packs = profile["enabled_packs"]
+    disabled = profile["disabled_features"]
+    domain_digest = extract_domain_digest(target)
 
     lines: list[str] = [
-        f"# {proj['name']} — AI 协作总入口（AGENTS.md）",
-        "",
-        "> 本文件由 `ai-dev-framework/scripts/init-project.py` 根据 `project-profile.yaml` 生成，是 Cursor / Claude Code / Codex / Antigravity 四端共享的单一入口。",
+        f"# {proj['name']} — AI 研发协作总纲（{tool_kind}）",
         "",
         "## 1. 项目画像",
         f"- **项目名称**：{proj['name']}",
-        f"- **项目类型**：`{proj['type']}`（`legacy` 必须先考古+锁现状行为再改动；`new` 先立薄版 `docs/domain/`）",
+        f"- **项目类型**：`{proj['type']}`（`legacy` 须先考古影响面 + 锁现状行为测试再改动；`new` 先立薄版 `docs/domain/`）",
+        f"- **仓库结构**：`{proj.get('layout', 'fullstack')}`",
     ]
     if proj.get("backend_path"):
-        lines.append(f"- **后端路径**：`{proj['backend_path']}`")
+        lines.append(f"- **后端目录**：`{proj['backend_path']}`")
     if proj.get("frontend_path"):
-        lines.append(f"- **前端路径**：`{proj['frontend_path']}`")
-
-    lines.extend([
-        "",
-        "## 2. 必读内核与业务大脑（按需切片装载，禁止整库硬塞）",
-        f"- **个人框架总纲**：`{fw_root / 'core/AGENTS-CORE.md'}`",
-        f"- **S/M/L 分级路由**：`{fw_root / 'core/triage.md'}`",
-        f"- **知识查证与反哺协议**：`{fw_root / 'core/knowledge-protocol.md'}`",
-        f"- **人工 2+1 轻卡点模板**：`{fw_root / 'core/human-checkpoints.md'}`",
-        "- **项目裁剪清单**：`project-profile.yaml`",
-        "- **本项目活业务大脑**：`docs/domain/README.md`、`docs/domain/invariants.md`、`docs/adr/README.md`",
-        "",
-        "## 3. 五阶段工作流与独立评审角色",
-        f"- 01 探索与 1 页决策简报：`{fw_root / 'core/workflows/01-discover-and-propose.md'}`",
-        f"- 02 多方案设计与红队审计：`{fw_root / 'core/workflows/02-design-and-audit.md'}`",
-        f"- 03 切片实施与 TDD：`{fw_root / 'core/workflows/03-plan-and-implement.md'}`",
-        f"- 04 门禁验证与人话导览：`{fw_root / 'core/workflows/04-verify-and-walkthrough.md'}`",
-        f"- 05 归档反哺与框架迭代：`{fw_root / 'core/workflows/05-archive-and-evolve.md'}`",
-        f"- 只读评审角色：`{fw_root / 'core/reviewers/'}`（`design-red-team.md` / `code-and-security-reviewer.md` / `acceptance-verifier.md`）",
-        "",
-        "## 4. 本项目已启用的能力包（Packs）",
-    ])
-
-    if enabled_packs:
-        for pack in enabled_packs:
-            pack_rule = fw_root / "packs" / pack / "rules.md"
-            opts = pack_options.get(pack, {})
-            extra_parts = []
-            if isinstance(opts, dict):
-                if opts.get("docs_root"):
-                    extra_parts.append(f"docs_root=`{opts['docs_root']}`")
-                if opts.get("enabled_submodules"):
-                    subs = ", ".join(f"`{s}`" for s in opts["enabled_submodules"])
-                    extra_parts.append(f"仅启用子模块: {subs}")
-                if opts.get("verify_script"):
-                    extra_parts.append(f"门禁脚本=`{opts['verify_script']}`")
-            extra_str = f"（{'；'.join(extra_parts)}）" if extra_parts else ""
-            lines.append(f"- **`{pack}`**：`{pack_rule}`{extra_str}")
+        lines.append(f"- **前端目录**：`{proj['frontend_path']}`")
+    if packs:
+        lines.append(f"- **已启用能力包**：{', '.join(f'`{p}`' for p in packs)}")
     else:
-        lines.append("- _当前未启用额外技术栈 Pack，仅执行 `core/` 通用内核规则。_")
+        lines.append("- **已启用能力包**：仅通用研发方法论内核（无额外技术栈 Pack）")
 
     lines.extend([
         "",
-        "## 5. 显式禁用的能力与规范（严禁 AI 强行加载或检查）",
+        "## 2. 活业务本质摘要（持续演进，先懂业务再给方案）",
+        domain_digest,
+        "",
+        "- 完整业务资产目录：`docs/domain/`（词汇、不变量、主链路）、`docs/adr/`（决策账本）、`docs/features|changes|bugfixes/`、`docs/standards/`（公共组件/方法/Jar）。",
+        "",
+        "## 3. 人机分工与五条铁律",
+        "- **角色翻转**：AI 是「调研员 + 方案设计师 + 工程师 + 自检员」，必须**主动先查代码库与业务文档**、暴露冲突与风险、给出 **≥2 套方案对比与推荐** 供人评审裁决；禁止把思考负担甩给人，也禁止不调研就盲目写代码。",
+        "- **铁律 1（查证先于提问）**：代码库、`docs/domain/`、`docs/adr/` 与公共规范已能回答的问题直接采用并标出处；只把真正的权衡决策点抛给人。",
+        "- **铁律 2（排除项硬红线）**：人明确说“本期不做 / 禁止引入”的内容，严禁顺手从模板或老代码带入，验收时须反向扫描。",
+        "- **铁律 3（不变量不可侵犯）**：凡触及 `docs/domain/invariants.md` 或已有 ADR，未经人批准新 ADR 禁止擅自改写。",
+        "- **铁律 4（验证与实现隔离）**：M/L 级任务的设计红队审计、代码安全审查与最终验收须采用**独立只读上下文**，禁止写代码者自审自批。",
+        "- **铁律 5（禁止退化门禁）**：严禁删断言、过度 Mock 业务逻辑、加 `skipTests` / `@SuppressWarnings` / `eslint-disable` 伪造绿灯。",
+        "- **文档权威顺序**：`当次拍板的决策简报/ADR` → `docs/domain/invariants.md` → `正式需求/OpenSpec` → `设计文档` → `原型/现有代码`。",
+        "- 默认全部使用**简体中文**，直奔结论、权衡与风险。",
+        "",
+        "## 4. S / M / L 任务分级与 2+1 轻人工卡点",
+        "接到任务后，**第一步必须给出 S / M / L 分级判定与一句话理由**：",
+        "- **S 级（≤30 分钟，≤3 文件，无表结构/核心规则变更）**：快速查影响面 → 最小复现测试 → 修改验证 → 留 10 行精简记录。跳过重流程。",
+        "- **M 级（常规单模块功能/迭代变更）**：AI 查库出 **【卡点 1】1 页决策简报**（停等拍板）→ 轻设计与 Given-When-Then 验收矩阵 → TDD 实现 + 独立代码安全审查 → 门禁实测 + 输出 **【卡点 2】实现导览与脆弱点报告** → 归档并更新 `docs/domain/`。",
+        "- **L 级（复杂业务/架构变更/跨模块/高风险重构）**：深度反向访谈 + 决策简报 → 多方案设计 + ADR + 独立红队审计 → OpenSpec 提案切片 TDD → 全栈门禁 + 浏览器 E2E + 反敷衍验收 + 实现导览 → 归档反哺 + 阶段复盘卡。",
+        "- **自动升级红线（命中即至少升一级）**：涉及表结构/存量迁移、认证/权限/审批/安全边界、业务不变量、或老项目疑似历史兼容分支。",
+        "",
+        "## 5. 显式禁用项（严禁加载或强检）",
     ])
-    if disabled_features:
-        for item in disabled_features:
+    if disabled:
+        for item in disabled:
             lines.append(f"- {item}")
     else:
-        lines.append("- 未在 `project-profile.yaml` 中启用的 Pack 及子模块一律不加载、不强检。")
+        lines.append("- 未在 `project-profile.yaml` 启用的 Pack 与子模块一律不加载、不强检。")
 
     lines.extend([
         "",
-        "## 6. 每次协作的硬纪律",
-        "1. 接到任务先定 **S / M / L 分级**；M/L 级任务严禁跳过 **【卡点 1】1 页决策简报** 直接开写代码。",
-        "2. 需求与设计阶段必须 **AI 主动查库、暴露边界冲突、给 ≥2 套方案对比与推荐**，交给人评审拍板。",
-        "3. M/L 级交付后必须输出 **【卡点 2】实现导览与脆弱点报告**（含真实验证证据与 `docs/domain/` 增量草案）。",
+        "## 6. 本项目已编译的阶段流程与编码规范（按需/自动触发）",
+        *local_nav_lines,
         "",
     ])
     return "\n".join(lines)
 
 
-def render_claude_md(project_name: str) -> str:
-    return (
-        f"# {project_name} (Claude Code 入口)\n\n"
-        "请优先读取并严格遵循根目录的 `AGENTS.md` 与 `project-profile.yaml`。\n\n"
-        "- 所有分级规则、工作流、已启用 Pack、禁用红线与活业务大脑索引均以 `AGENTS.md` 为单一事实源。\n"
-        "- 遇到 M/L 级需求，先输出《1 页决策简报》等待人拍板，严禁跳过决策直接大改代码。\n"
+def build_workflow_units(profile: dict[str, Any]) -> list[dict[str, str]]:
+    """将五阶段工作流 + 独立评审角色 + 卡点模板 + verify-loop 编译为 4 个项目内自包含单元。"""
+    w01 = read_text(CORE_ROOT / "workflows" / "01-discover-and-propose.md")
+    w02 = read_text(CORE_ROOT / "workflows" / "02-design-and-audit.md")
+    w03 = read_text(CORE_ROOT / "workflows" / "03-plan-and-implement.md")
+    w04 = read_text(CORE_ROOT / "workflows" / "04-verify-and-walkthrough.md")
+    w05 = read_text(CORE_ROOT / "workflows" / "05-archive-and-evolve.md")
+    r_red = read_text(CORE_ROOT / "reviewers" / "design-red-team.md")
+    r_code = read_text(CORE_ROOT / "reviewers" / "code-and-security-reviewer.md")
+    r_acc = read_text(CORE_ROOT / "reviewers" / "acceptance-verifier.md")
+    checkpoints = read_text(CORE_ROOT / "human-checkpoints.md")
+
+    # 切分卡点 1 与 卡点 2/+1
+    cp_parts = checkpoints.split("\n## 卡点 2：")
+    cp1_section = cp_parts[0]
+    cp2_section = "## 卡点 2：" + cp_parts[1] if len(cp_parts) > 1 else checkpoints
+
+    verify_extra = ""
+    if "verify-loop" in profile["enabled_packs"]:
+        v_script = profile["pack_options"].get("verify-loop", {}).get("verify_script", "")
+        verify_extra = "\n\n---\n\n" + read_text(PACKS_ROOT / "verify-loop" / "rules.md")
+        if v_script:
+            verify_extra += f"\n\n- **本项目登记的一键门禁脚本**：`{v_script}`（交付前必须实际执行并附输出摘要）。"
+
+    return [
+        {
+            "id": "ai-dev-discover",
+            "cursor_file": "31-workflow-discover.mdc",
+            "description": "需求分析、老项目考古、反向拷问、业务冲突排查与输出《1页决策简报》（开发前卡点1）。在接到新需求、改造需求或需要澄清方案时使用。",
+            "body": f"{w01}\n\n---\n\n{cp1_section}\n",
+        },
+        {
+            "id": "ai-dev-design-audit",
+            "cursor_file": "32-workflow-design-audit.mdc",
+            "description": "多方案架构/接口/数据设计、沉淀 ADR 与独立只读设计红队审计。在做技术方案设计、架构评审或设计自检时使用。",
+            "body": f"{w02}\n\n---\n\n{r_red}\n",
+        },
+        {
+            "id": "ai-dev-implement",
+            "cursor_file": "33-workflow-implement.mdc",
+            "description": "任务拆解、OpenSpec（L级）切片实施、TDD 测试先行与独立只读代码和安全审查。在开始编码实现、写单测或做代码审查时使用。",
+            "body": f"{w03}\n\n---\n\n{r_code}\n",
+        },
+        {
+            "id": "ai-dev-verify-archive",
+            "cursor_file": "34-workflow-verify-archive.mdc",
+            "description": "测试方案执行、六阶段门禁与浏览器 E2E 巡检、反敷衍验收、输出《实现导览与脆弱点报告》（卡点2）、增量归档与 docs/domain/ 业务记忆反哺复盘。",
+            "body": f"{w04}{verify_extra}\n\n---\n\n{r_acc}\n\n---\n\n{w05}\n\n---\n\n{cp2_section}\n",
+        },
+    ]
+
+
+def with_frontmatter_and_marker(frontmatter: str, body: str) -> str:
+    return f"---\n{frontmatter.strip()}\n---\n\n{MANAGED_MARKER}\n\n{body.strip()}\n"
+
+
+def with_marker(body: str) -> str:
+    return f"{MANAGED_MARKER}\n\n{body.strip()}\n"
+
+
+def collect_managed_files(target: Path) -> set[Path]:
+    """扫描目标项目内带托管标记的历史生成文件（仅扫描框架可能写入的受控位置）。"""
+    candidates: list[Path] = [
+        target / "AGENTS.md",
+        target / "CLAUDE.md",
+    ]
+    for pattern_dir in (
+        target / ".cursor" / "rules",
+        target / ".claude" / "rules",
+        target / ".claude" / "skills",
+        target / ".agents" / "skills",
+    ):
+        if pattern_dir.exists():
+            candidates.extend(p for p in pattern_dir.rglob("*") if p.is_file())
+
+    # 子目录中的 AGENTS.md（支持任意深度的同仓 monorepo，跳过重型构建目录）
+    skip_dirs = {".git", "node_modules", "target", "dist", "build", ".venv", "__pycache__", ".idea"}
+    base_depth = len(target.resolve().parts)
+    for root, dirs, files in os.walk(target.resolve()):
+        cur = Path(root)
+        depth = len(cur.parts) - base_depth
+        dirs[:] = [d for d in dirs if d not in skip_dirs and not d.startswith(".")]
+        if depth >= 4:
+            dirs[:] = []
+        if depth >= 1 and "AGENTS.md" in files:
+            candidates.append(cur / "AGENTS.md")
+
+    managed: set[Path] = set()
+    for p in candidates:
+        if not p.is_file():
+            continue
+        try:
+            head = p.read_text(encoding="utf-8")[:512]
+        except Exception:
+            continue
+        if MANAGED_DETECT_TOKEN in head:
+            managed.add(p.resolve())
+    return managed
+
+
+def prune_empty_parents(path: Path, stop_at: Path) -> None:
+    cur = path.parent
+    stop_resolved = stop_at.resolve()
+    while cur.resolve() != stop_resolved:
+        try:
+            if cur.exists() and not any(cur.iterdir()):
+                cur.rmdir()
+                cur = cur.parent
+            else:
+                break
+        except OSError:
+            break
+
+
+def sync_adapters(target: Path, profile: dict[str, Any]) -> tuple[list[str], list[str], list[str]]:
+    """根据 enabled_tools（四选一或选多）编译生成各工具专属原生文件，并安全清理已停用工具的托管文件。"""
+    tools = [t for t in profile["enabled_tools"] if t in VALID_TOOLS]
+    if not tools:
+        raise ValueError("project-profile.yaml 中未配置有效的 enabled_tools（请至少选择 antigravity / claude / codex / cursor 之一）。")
+
+    previously_managed = collect_managed_files(target)
+    written: dict[Path, str] = {}
+    notes: list[str] = []
+
+    proj = profile["project"]
+    be_enabled = has_backend_scope(profile, target)
+    fe_enabled = has_frontend_scope(profile, target)
+
+    be_body = render_backend_standards_body(profile, target) if be_enabled else ""
+    fe_body = render_frontend_standards_body(profile, target) if fe_enabled else ""
+    workflow_units = build_workflow_units(profile)
+
+    be_globs = build_globs(
+        proj.get("backend_path", ""),
+        ["**/*.java", "**/pom.xml", "**/build.gradle*", "**/*Mapper.xml", "**/application*.yml", "**/application*.yaml", "**/application*.properties"],
+    )
+    fe_globs = build_globs(
+        proj.get("frontend_path", ""),
+        ["**/*.vue", "**/*.ts", "**/*.tsx", "**/*.js", "**/*.jsx", "**/package.json", "**/vite.config.*"],
     )
 
+    # 1) Cursor 适配（完全独立在 .cursor/rules/）
+    if "cursor" in tools:
+        cursor_nav: list[str] = []
+        if be_enabled:
+            cursor_nav.append(f"- **后端编码规范（公共方法/Jar/安全）**：`.cursor/rules/10-backend-standards.mdc`（编辑后端代码时自动按路径触发）")
+        if fe_enabled:
+            cursor_nav.append(f"- **前端编码规范（公共组件/封装/安全）**：`.cursor/rules/20-frontend-standards.mdc`（编辑前端代码时自动按路径触发）")
+        for wf in workflow_units:
+            cursor_nav.append(f"- **阶段工作流 `{wf['id']}`**：`.cursor/rules/{wf['cursor_file']}`（{wf['description']}）")
 
-def render_cursor_mdc(project_name: str) -> str:
-    return (
-        "---\n"
-        f'description: "{project_name} 统一 AI 研发框架薄入口（指向 AGENTS.md 与 project-profile.yaml）"\n'
-        "alwaysApply: true\n"
-        "---\n\n"
-        f"# {project_name} AI 研发框架入口\n\n"
-        "每次处理需求、设计、编码或排查前，请先读取根目录 `AGENTS.md` 与 `project-profile.yaml`：\n\n"
-        "1. 严格遵守 `project-profile.yaml` 中声明的启用 Pack 与禁用项（未启用的规范不加载、不强检）。\n"
-        "2. 先按 `core/triage.md` 判定 **S / M / L 分级**；M/L 级任务必须先提交《1 页决策简报》供人评审拍板。\n"
-        "3. 交付 M/L 级改动后必须输出《实现导览与脆弱点报告》，并提炼 `docs/domain/` 活业务记忆增量更新。\n"
-    )
+        core_md = render_core_body(profile, target, "Cursor", cursor_nav)
+        fm_core = (
+            f'description: "{proj["name"]} 核心协作总纲、S/M/L分级、2+1卡点与活业务本质摘要"\n'
+            "alwaysApply: true"
+        )
+        written[(target / ".cursor" / "rules" / "00-ai-core.mdc").resolve()] = with_frontmatter_and_marker(fm_core, core_md)
 
+        if be_enabled:
+            globs_str = ", ".join(be_globs)
+            fm_be = (
+                f'description: "{proj["name"]} 后端编码规范：公共 Jar 依赖、后端公共方法、分层与安全红线"\n'
+                f"globs: {globs_str}\n"
+                "alwaysApply: false"
+            )
+            written[(target / ".cursor" / "rules" / "10-backend-standards.mdc").resolve()] = with_frontmatter_and_marker(fm_be, be_body)
 
-def sync_adapters(target: Path, profile: dict[str, Any]) -> list[str]:
-    updated: list[str] = []
+        if fe_enabled:
+            globs_str = ", ".join(fe_globs)
+            fm_fe = (
+                f'description: "{proj["name"]} 前端编码规范：前端公共组件、通用封装、状态与安全红线"\n'
+                f"globs: {globs_str}\n"
+                "alwaysApply: false"
+            )
+            written[(target / ".cursor" / "rules" / "20-frontend-standards.mdc").resolve()] = with_frontmatter_and_marker(fm_fe, fe_body)
 
-    agents_path = target / "AGENTS.md"
-    agents_path.write_text(render_agents_md(profile), encoding="utf-8")
-    updated.append("AGENTS.md")
+        for wf in workflow_units:
+            fm_wf = (
+                f'description: "{wf["description"]}"\n'
+                "alwaysApply: false"
+            )
+            written[(target / ".cursor" / "rules" / wf["cursor_file"]).resolve()] = with_frontmatter_and_marker(fm_wf, wf["body"])
 
-    claude_path = target / "CLAUDE.md"
-    claude_path.write_text(render_claude_md(profile["project"]["name"]), encoding="utf-8")
-    updated.append("CLAUDE.md")
+    # 2) Claude Code 适配（完全独立在 CLAUDE.md + .claude/rules/ + .claude/skills/）
+    if "claude" in tools:
+        claude_nav: list[str] = []
+        if be_enabled:
+            claude_nav.append("- **后端编码规范（公共方法/Jar/安全）**：`.claude/rules/backend-standards.md`（按 `paths` 自动触发）")
+            paths_yaml = "\n".join(f'  - "{g}"' for g in be_globs)
+            fm_be = f"paths:\n{paths_yaml}"
+            written[(target / ".claude" / "rules" / "backend-standards.md").resolve()] = with_frontmatter_and_marker(fm_be, be_body)
 
-    cursor_rule_path = target / ".cursor" / "rules" / "00-ai-framework.mdc"
-    cursor_rule_path.parent.mkdir(parents=True, exist_ok=True)
-    cursor_rule_path.write_text(render_cursor_mdc(profile["project"]["name"]), encoding="utf-8")
-    updated.append(".cursor/rules/00-ai-framework.mdc")
+        if fe_enabled:
+            claude_nav.append("- **前端编码规范（公共组件/封装/安全）**：`.claude/rules/frontend-standards.md`（按 `paths` 自动触发）")
+            paths_yaml = "\n".join(f'  - "{g}"' for g in fe_globs)
+            fm_fe = f"paths:\n{paths_yaml}"
+            written[(target / ".claude" / "rules" / "frontend-standards.md").resolve()] = with_frontmatter_and_marker(fm_fe, fe_body)
 
-    return updated
+        for wf in workflow_units:
+            claude_nav.append(f"- **阶段 Skill `{wf['id']}`**：`.claude/skills/{wf['id']}/SKILL.md`（{wf['description']}）")
+            fm_sk = f"name: {wf['id']}\ndescription: {wf['description']}"
+            written[(target / ".claude" / "skills" / wf["id"] / "SKILL.md").resolve()] = with_frontmatter_and_marker(fm_sk, wf["body"])
+
+        core_md = render_core_body(profile, target, "Claude Code", claude_nav)
+        written[(target / "CLAUDE.md").resolve()] = with_marker(core_md)
+
+    # 3) Antigravity / Codex 适配（原生 AGENTS.md + .agents/skills/ + 同仓子目录级 AGENTS.md）
+    agent_tools = [t for t in ("antigravity", "codex") if t in tools]
+    if agent_tools:
+        label = " / ".join("Antigravity" if t == "antigravity" else "Codex" for t in agent_tools)
+        agent_nav: list[str] = []
+
+        if be_enabled:
+            be_subdir = is_in_repo_subdir(target, proj.get("backend_path", ""))
+            if be_subdir is not None:
+                rel_be = be_subdir.relative_to(target.resolve())
+                written[(be_subdir / "AGENTS.md").resolve()] = with_marker(be_body)
+                agent_nav.append(f"- **后端编码规范（公共方法/Jar/安全）**：`{rel_be / 'AGENTS.md'}`（进入后端目录自动生效）")
+            else:
+                be_sk_id = "ai-dev-backend-standards"
+                fm_be_sk = (
+                    f"name: {be_sk_id}\n"
+                    f"description: {proj['name']} 后端编码规范：公共 Jar 依赖、后端公共方法、分层与安全红线。编写或审查后端代码前必读。"
+                )
+                written[(target / ".agents" / "skills" / be_sk_id / "SKILL.md").resolve()] = with_frontmatter_and_marker(fm_be_sk, be_body)
+                agent_nav.append(f"- **后端编码规范（公共方法/Jar/安全）**：`.agents/skills/{be_sk_id}/SKILL.md`（编码前按需加载）")
+                if proj.get("layout") == "fullstack" and proj.get("backend_path"):
+                    notes.append(f"提示：后端子目录 `{proj['backend_path']}` 尚不存在，已暂生成为 `.agents/skills/{be_sk_id}/SKILL.md`；建好目录后运行 `--sync` 将自动升级为 `{proj['backend_path']}/AGENTS.md`。")
+
+        if fe_enabled:
+            fe_subdir = is_in_repo_subdir(target, proj.get("frontend_path", ""))
+            if fe_subdir is not None:
+                rel_fe = fe_subdir.relative_to(target.resolve())
+                written[(fe_subdir / "AGENTS.md").resolve()] = with_marker(fe_body)
+                agent_nav.append(f"- **前端编码规范（公共组件/封装/安全）**：`{rel_fe / 'AGENTS.md'}`（进入前端目录自动生效）")
+            else:
+                fe_sk_id = "ai-dev-frontend-standards"
+                fm_fe_sk = (
+                    f"name: {fe_sk_id}\n"
+                    f"description: {proj['name']} 前端编码规范：前端公共组件、通用封装、状态与安全红线。编写或审查前端页面前必读。"
+                )
+                written[(target / ".agents" / "skills" / fe_sk_id / "SKILL.md").resolve()] = with_frontmatter_and_marker(fm_fe_sk, fe_body)
+                agent_nav.append(f"- **前端编码规范（公共组件/封装/安全）**：`.agents/skills/{fe_sk_id}/SKILL.md`（编码前按需加载）")
+                if proj.get("layout") == "fullstack" and proj.get("frontend_path"):
+                    notes.append(f"提示：前端子目录 `{proj['frontend_path']}` 尚不存在，已暂生成为 `.agents/skills/{fe_sk_id}/SKILL.md`；建好目录后运行 `--sync` 将自动升级为 `{proj['frontend_path']}/AGENTS.md`。")
+
+        for wf in workflow_units:
+            agent_nav.append(f"- **阶段 Skill `{wf['id']}`**：`.agents/skills/{wf['id']}/SKILL.md`（{wf['description']}）")
+            fm_sk = f"name: {wf['id']}\ndescription: {wf['description']}"
+            written[(target / ".agents" / "skills" / wf["id"] / "SKILL.md").resolve()] = with_frontmatter_and_marker(fm_sk, wf["body"])
+
+        core_md = render_core_body(profile, target, label, agent_nav)
+        written[(target / "AGENTS.md").resolve()] = with_marker(core_md)
+
+    # 写入新文件
+    updated_rels: list[str] = []
+    for dest, content in sorted(written.items()):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content, encoding="utf-8")
+        updated_rels.append(str(dest.relative_to(target.resolve())))
+
+    # 清理不再需要的托管文件（绝不触碰非框架托管的手写文件）
+    pruned_rels: list[str] = []
+    stale_files = sorted(previously_managed - set(written.keys()))
+    for stale in stale_files:
+        try:
+            rel = str(stale.relative_to(target.resolve()))
+            stale.unlink()
+            prune_empty_parents(stale, target)
+            pruned_rels.append(rel)
+        except OSError:
+            pass
+
+    return updated_rels, pruned_rels, notes
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="初始化并同步 Personal AI-Dev Framework 到目标项目")
+    parser = argparse.ArgumentParser(
+        description="Personal AI-Dev Framework v1.1：按所选 AI 工具将裁剪后的规范编译进目标项目内部"
+    )
     parser.add_argument("--target", required=True, help="目标项目根目录路径")
     parser.add_argument("--name", help="项目名称（默认取目标目录名）")
     parser.add_argument("--type", choices=["new", "legacy"], default="legacy", help="项目类型：new 或 legacy")
+    parser.add_argument(
+        "--layout",
+        choices=list(VALID_LAYOUTS),
+        default=None,
+        help="仓库结构：fullstack（前后端同仓）| backend-only | frontend-only | multi-repo（省略时自动探测）",
+    )
+    parser.add_argument("--backend-path", default=None, help="后端路径（同仓示例 backend，纯后端 .）")
+    parser.add_argument("--frontend-path", default=None, help="前端路径（同仓示例 frontend，纯前端 .）")
+    parser.add_argument(
+        "--tools",
+        default="",
+        help=f"必填（初始化时）：逗号分隔启用的 AI 工具，四选一或选多：{', '.join(VALID_TOOLS)}",
+    )
     parser.add_argument(
         "--packs",
         default="",
         help=f"逗号分隔启用的 Pack 列表，可选：{', '.join(available_packs())}",
     )
-    parser.add_argument("--sync", action="store_true", help="仅根据已有 project-profile.yaml 重新同步四端入口")
+    parser.add_argument("--sync", action="store_true", help="根据已有 project-profile.yaml 与 docs/ 重新编译同步规则（自动清理已取消工具的托管文件）")
     parser.add_argument("--force", action="store_true", help="初始化时覆盖已存在的模板文件（谨慎使用）")
 
     args = parser.parse_args()
@@ -309,37 +841,84 @@ def main() -> int:
             print(f"[ERROR] 未找到 {profile_path}，请先去掉 --sync 执行初始化。", file=sys.stderr)
             return 1
         profile = parse_profile(profile_path)
-        updated = sync_adapters(target, profile)
-        print(f"[OK] 已根据 project-profile.yaml 同步四端入口至 {target}:")
+        if args.tools:
+            chosen_tools = [t.strip().lower() for t in args.tools.split(",") if t.strip()]
+            unknown_t = [t for t in chosen_tools if t not in VALID_TOOLS]
+            if unknown_t:
+                print(f"[ERROR] 未知工具: {', '.join(unknown_t)}；可选: {', '.join(VALID_TOOLS)}", file=sys.stderr)
+                return 1
+            profile["enabled_tools"] = chosen_tools
+        try:
+            updated, pruned, notes = sync_adapters(target, profile)
+        except ValueError as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 1
+        print(f"[OK] 已编译同步至 {target}（启用工具: {', '.join(profile['enabled_tools'])}）:")
         for f in updated:
-            print(f"  - {f}")
+            print(f"  * {f}")
+        if pruned:
+            print("已自动清理停用工具/旧托管文件:")
+            for f in pruned:
+                print(f"  - {f}")
+        for note in notes:
+            print(f"  ! {note}")
         return 0
+
+    # 初始化模式：强制明确选择工具（四选一或选多），杜绝默认混杂
+    chosen_tools = [t.strip().lower() for t in args.tools.split(",") if t.strip()]
+    if not chosen_tools:
+        print(
+            f"[ERROR] 请通过 --tools 明确选择本项目使用的 AI 工具（四选一或任意多选）：{', '.join(VALID_TOOLS)}\n"
+            f"  示例：--tools cursor  或  --tools antigravity,claude",
+            file=sys.stderr,
+        )
+        return 1
+    unknown_tools = [t for t in chosen_tools if t not in VALID_TOOLS]
+    if unknown_tools:
+        print(f"[ERROR] 未知工具: {', '.join(unknown_tools)}；可选: {', '.join(VALID_TOOLS)}", file=sys.stderr)
+        return 1
+    # 去重保序
+    chosen_tools = list(dict.fromkeys(chosen_tools))
 
     valid_packs = set(available_packs())
     chosen_packs = [p.strip() for p in args.packs.split(",") if p.strip()]
-    unknown = [p for p in chosen_packs if p not in valid_packs]
-    if unknown:
-        print(f"[ERROR] 未知 Pack: {', '.join(unknown)}；可选: {', '.join(sorted(valid_packs))}", file=sys.stderr)
+    unknown_packs = [p for p in chosen_packs if p not in valid_packs]
+    if unknown_packs:
+        print(f"[ERROR] 未知 Pack: {', '.join(unknown_packs)}；可选: {', '.join(sorted(valid_packs))}", file=sys.stderr)
         return 1
 
+    layout, backend_path, frontend_path = detect_layout_and_paths(
+        target, args.layout, args.backend_path, args.frontend_path, chosen_packs
+    )
     project_name = args.name or target.name
-    created = copy_template_skeleton(target, project_name, args.type, chosen_packs, args.force)
+    created = copy_template_skeleton(
+        target, project_name, args.type, layout, backend_path, frontend_path, chosen_tools, chosen_packs, args.force
+    )
     profile = parse_profile(target / "project-profile.yaml")
-    updated = sync_adapters(target, profile)
+    updated, pruned, notes = sync_adapters(target, profile)
 
-    print(f"[OK] 已将 Personal AI-Dev Framework 接入项目: {target}")
+    print(f"[OK] 已将 Personal AI-Dev Framework v1.1 接入项目: {target}")
+    print(f"     布局: {layout} | 后端: {backend_path or '(无)'} | 前端: {frontend_path or '(无)'} | 工具: {', '.join(chosen_tools)}")
     if created:
-        print("新建模板文件:")
+        print("新建骨架文档:")
         for f in created:
             print(f"  + {f}")
     else:
         print("模板骨架已存在（未覆盖原有业务文档）。")
-    print("已生成/更新四端入口:")
+    print("已编译生成工具原生规范:")
     for f in updated:
         print(f"  * {f}")
+    if pruned:
+        print("已清理旧托管文件:")
+        for f in pruned:
+            print(f"  - {f}")
+    for note in notes:
+        print(f"  ! {note}")
     print("\n下一步建议：")
-    print(f"  1. 检查并裁剪 {target / 'project-profile.yaml'} 中的 enabled_submodules 与 disabled_features")
-    print(f"  2. 如有修改，运行: python3 {Path(__file__).resolve()} --target \"{target}\" --sync")
+    print(f"  1. 在 {target / 'docs/standards/'} 登记本项目前端公共组件、后端公共方法与公共 Jar")
+    print(f"  2. 检查并裁剪 {target / 'project-profile.yaml'} 中的 enabled_tools / enabled_submodules / disabled_features")
+    print(f"  3. 每次更新 project-profile.yaml、docs/domain/ 或 docs/standards/ 后，运行:")
+    print(f"     python3 {Path(__file__).resolve()} --target \"{target}\" --sync")
     return 0
 
 

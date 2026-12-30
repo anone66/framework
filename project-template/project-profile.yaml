@@ -1,5 +1,5 @@
-# 项目能力裁剪清单（project-profile.yaml）
-# 修改本文件后，运行 init-project.py --target <项目目录> --sync 即可同步更新四端入口。
+# 项目能力裁剪与工具适配清单（project-profile.yaml）
+# 修改本文件，或更新 docs/domain/ 与 docs/standards/ 后，运行 --sync 即可将规范编译同步至所选 AI 工具的原生目录。
 
 framework_root: "{{FRAMEWORK_ROOT}}"
 
@@ -7,11 +7,22 @@ project:
   name: "{{PROJECT_NAME}}"
   # new（新项目/绿地） | legacy（老项目/存量演进，启用先考古+锁现状流程）
   type: "{{PROJECT_TYPE}}"
-  # 单仓可留空；若前后端分目录/三仓，在此标明路径便于 AI 精准定位
-  backend_path: ""
-  frontend_path: ""
+  # fullstack（前后端同仓） | backend-only（纯后端） | frontend-only（纯前端） | multi-repo（多仓/三仓）
+  layout: "{{PROJECT_LAYOUT}}"
+  # 路径说明：
+  # - 前后端同仓（fullstack）：填仓内相对目录，如 backend / server 与 frontend / web
+  # - 纯后端单仓（backend-only）：backend_path: "."，frontend_path: ""
+  # - 纯前端单仓（frontend-only）：backend_path: ""，frontend_path: "."
+  # - 多仓/三仓（multi-repo）：可填相对或绝对路径，如 "../xxx-backend"
+  backend_path: "{{BACKEND_PATH}}"
+  frontend_path: "{{FRONTEND_PATH}}"
 
-# 仅加载这里启用的 Pack；未列出的 Pack 不会进入 AI 上下文，也不做强制检查
+# 按需启用 AI 工具适配（四选一或任意多选，互不混杂）：
+# 可选值：antigravity | claude | codex | cursor
+enabled_tools:
+{{ENABLED_TOOLS_YAML}}
+
+# 仅编译这里启用的 Pack；未列出的 Pack 不会进入项目规则，也不做强制检查
 enabled_packs:
 {{ENABLED_PACKS_YAML}}
 
@@ -24,7 +35,7 @@ disabled_features:
 # 针对已启用 Pack 的精细子模块开关
 pack_options:
   nja-core:
-    # 指向团队原始 nja-project-cursor-framework 仓库路径（如项目内 .cursor 或本机绝对路径）
+    # 指向团队原始 nja-project-cursor-framework 文档仓库路径（项目内相对路径或本机绝对路径）
     docs_root: ".cursor"
     # 按本项目实际用到的底层能力勾选，未勾选的一律忽略
     enabled_submodules:

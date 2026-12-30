@@ -1,6 +1,7 @@
 id: verify-loop
 name: 六阶段自动化验证门禁与浏览器巡检包
-version: 1.0.0
+version: 1.1.0
+scope: verify
 description: 提炼自 ECC Verification Loop，提供一键全栈门禁脚本模板与浏览器端到端巡检规范。
 
 submodules:

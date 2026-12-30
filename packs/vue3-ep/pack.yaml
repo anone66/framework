@@ -1,6 +1,7 @@
 id: vue3-ep
 name: Vue 3 + Element Plus 前端工程包
-version: 1.0.0
+version: 1.1.0
+scope: frontend
 description: Vue 3 + TypeScript + Element Plus + Vite 的组件拆分、前端安全与契约校验规范。
 
 submodules:

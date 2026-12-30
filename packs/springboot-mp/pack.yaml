@@ -1,6 +1,7 @@
 id: springboot-mp
 name: Spring Boot 3 + MyBatis-Plus 后端工程与安全包
-version: 1.0.0
+version: 1.1.0
+scope: backend
 description: 提炼自 ECC 实战项目的 Java / Spring Boot 3 + MyBatis-Plus 规范、分层边界与安全一票否决红线。
 
 submodules:

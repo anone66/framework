@@ -1,6 +1,7 @@
 id: nja-core
 name: NJA 底层平台能力包（模块化按需裁剪）
-version: 1.0.0
+version: 1.1.0
+scope: fullstack
 description: >
   适配依赖 nja-saas-core 2.0 及前端 common_module 的项目。
   支持在 project-profile.yaml 中按子模块精细启用/禁用，彻底告别“没用到某个模块却被强制检查”的负担。
