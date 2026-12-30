@@ -2,6 +2,17 @@
 
 记录本个人 AI 开发框架的演进历史。每次从真实项目复盘（`docs/retro/`）中发现流程摩擦或 AI 盲区，均在此记录改进项。
 
+## [v1.2.0] - 2026-12-30
+
+### 新增：老项目冷启动建档 + NJA 架构文档按子模块裁剪同步
+- **老项目冷启动建档工作流（`core/workflows/00-onboard-project.md` → `ai-dev-onboard`）**：
+  - 填补脚本接入后与首次业务开发之间的空窗，采用“全局一次建骨，模块按需长肉”策略，15~20 分钟自动盘点后端公共 Jar/公共方法、前端公共组件（`docs/standards/`）与薄版业务大脑（`docs/domain/`），人纠偏后跑 `--sync` 固化。
+  - 自动编译为各所选工具的原生入口（Cursor `30-workflow-onboard.mdc`、Claude `.claude/skills/ai-dev-onboard/SKILL.md`、Antigravity/Codex `.agents/skills/ai-dev-onboard/SKILL.md`）。
+- **NJA 架构文档按子模块裁剪同步至项目内 `docs/standards/nja/`**：
+  - 新增 `--nja-source` 参数与 `pack_options.nja-core.source_root` 配置。
+  - `--sync` 自动从本地 `nja-project-cursor-framework` 仅提取 `enabled_submodules` 勾选模块的 `*-使用说明.md`、规范及（勾选 `vue2-ui` 时）前端公共组件文档，生成项目专属 `docs/standards/nja/INDEX.md`，彻底剔除 46M 指南、旧版冲突规则与未启用模块。
+  - 支持取消勾选子模块或停用 `nja-core` 时自动安全清理旧文档；且团队协作者拉取已提交 `docs/standards/nja/` 的仓库后，即使本机无 NJA 源仓库也可无缝运行 `--sync`。
+
 ## [v1.1.0] - 2026-12-30
 
 ### 架构升级：按工具独立编译 + 零外链衰减 + 前后端同仓原生触发

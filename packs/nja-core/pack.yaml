@@ -1,13 +1,14 @@
 id: nja-core
-name: NJA 底层平台能力包（模块化按需裁剪）
-version: 1.1.0
+name: NJA 底层平台能力包（模块化按需裁剪与文档同步）
+version: 1.2.0
 scope: fullstack
 description: >
   适配依赖 nja-saas-core 2.0 及前端 common_module 的项目。
-  支持在 project-profile.yaml 中按子模块精细启用/禁用，彻底告别“没用到某个模块却被强制检查”的负担。
+  支持在 project-profile.yaml 中按子模块精细启用/禁用，并在 --sync 时自动从本地 nja-project-cursor-framework
+  仅裁剪同步已勾选模块的架构文档至目标项目 docs/standards/nja/（不引入 46M 指南、冲突旧规则及未启用模块）。
 
-# 可选：指向团队原始 nja-project-cursor-framework 文档仓库路径（绝对路径或项目内相对路径如 .cursor）
-default_docs_root: .cursor
+# 可选：本地 nja-project-cursor-framework 源仓库路径（在项目 project-profile.yaml 的 pack_options.nja-core.source_root 配置）
+default_source_root: ""
 
 # 项目在 project-profile.yaml 中可按需开启的子能力
 submodules:
@@ -38,9 +39,14 @@ submodules:
   java-ai:
     label: AI OCR / 字段提取 / MCP
     registry_ids: [java.nja-saas-ai-ocr, java.nja-saas-ai-field-extract, java.nja-saas-ai-mcp]
+  java-pre-review:
+    label: 预审能力（nja-saas-pre-review）
+    registry_ids: [java.nja-saas-pre-review]
   vue2-ui:
     label: Vue 2 + Element UI + main-body / setSearch / compTable 通用组件
     registry_ids: [ui.*]
+  vue2-weboffice:
+    label: 前端 WebOffice 集成说明
   liquibase:
     label: Liquibase 脚本生成与基线 DDL 同步
   zentao:

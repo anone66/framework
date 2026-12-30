@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
 """
-Personal AI-Dev Framework v1.1 项目接入与按工具编译同步脚本（零第三方依赖，仅用 Python 标准库）。
+Personal AI-Dev Framework v1.2 项目接入、NJA 文档按需裁剪同步与按工具编译脚本（零第三方依赖，仅用 Python 标准库）。
 
-核心设计（v1.1）：
+核心能力（v1.2）：
 1. 工具四选一或任意多选（antigravity / claude / codex / cursor），互不混杂，不污染未选工具的目录。
-2. 零运行时外链：按 project-profile.yaml 将裁剪后的核心纪律、阶段工作流、前后端编码规范直接编译进目标项目原生目录。
-3. 业务本质自动注入：同步时自动从目标项目 docs/domain/ 提炼核心业务词汇与不变量摘要内联进常驻入口。
-4. 前后端同仓/单仓/多仓全兼容：
-   - Cursor: .cursor/rules/（00 常驻 + 10/20 按前后端 globs 自动触发 + 31~34 按阶段语义触发）
-   - Claude Code: CLAUDE.md + .claude/rules/（按前后端 paths 自动触发）+ .claude/skills/
-   - Antigravity / Codex: AGENTS.md + .agents/skills/ + 前后端同仓子目录级 AGENTS.md
-5. 安全清理：取消某个工具或 Pack 后，--sync 自动清理带托管标记的过期文件，绝不误删业务代码与手工文档。
+2. 零运行时外链：将裁剪后的协作纪律、阶段工作流（含老项目冷启动建档 ai-dev-onboard）、前后端编码规范直接编译进目标项目原生目录。
+3. NJA 底层文档按子模块裁剪同步：启用 nja-core 且配置 source_root 后，仅将已勾选子模块的 *-使用说明.md / 规范 / 前端公共组件文档同步到目标项目 docs/standards/nja/，彻底剔除 46M 指南、旧版冲突规则与未启用模块。
+4. 业务本质与公共资产自动内联：同步时自动抽取 docs/domain/ 业务摘要内联进常驻入口，合并 docs/standards/ 公共组件/方法/Jar 至前后端编码规则。
+5. 安全清理：取消某个工具、Pack 或 NJA 子模块后，--sync 自动清理带托管标记的过期文件，绝不误删业务代码与手工文档。
 """
 
 from __future__ import annotations
@@ -31,22 +28,38 @@ PACKS_ROOT = FRAMEWORK_ROOT / "packs"
 VALID_TOOLS = ("antigravity", "claude", "codex", "cursor")
 VALID_LAYOUTS = ("fullstack", "backend-only", "frontend-only", "multi-repo")
 
-MANAGED_MARKER = "<!-- managed-by: personal-ai-dev-framework v1.1 (请勿直接手改，修改 project-profile.yaml / docs 后运行 --sync) -->"
+MANAGED_MARKER = "<!-- managed-by: personal-ai-dev-framework v1.2 (请勿直接手改，修改 project-profile.yaml / docs 后运行 --sync) -->"
 MANAGED_DETECT_TOKEN = "managed-by: personal-ai-dev-framework"
 
-NJA_BACKEND_SUBMODULES = {
-    "java-core",
-    "java-base",
-    "java-flow",
-    "java-todo",
-    "java-message",
-    "java-fs",
-    "java-print",
-    "java-security",
-    "java-ai",
-    "liquibase",
+NJA_BACKEND_DOC_MAP: dict[str, list[str]] = {
+    "java-core": ["nja-saas-core-使用说明.md"],
+    "java-base": ["nja-saas-core-base-使用说明.md"],
+    "java-flow": ["nja-saas-core-flow-使用说明.md"],
+    "java-todo": ["nja-saas-core-todo-使用说明.md"],
+    "java-message": ["nja-saas-core-message-使用说明.md"],
+    "java-fs": ["nja-saas-core-fs-使用说明.md"],
+    "java-print": ["nja-saas-core-print-使用说明.md"],
+    "java-security": ["nja-saas-core-security-使用说明.md"],
+    "java-ai": [
+        "nja-saas-ai-ocr-使用说明.md",
+        "nja-saas-ai-field-extract-使用说明.md",
+        "nja-saas-ai-mcp-使用说明.md",
+    ],
+    "java-pre-review": ["nja-saas-pre-review-使用说明.md"],
 }
-NJA_FRONTEND_SUBMODULES = {"vue2-ui"}
+
+NJA_BACKEND_SUBMODULES = set(NJA_BACKEND_DOC_MAP.keys()) | {"liquibase"}
+NJA_FRONTEND_SUBMODULES = {"vue2-ui", "vue2-weboffice"}
+
+NJA_FRONTEND_CORE_FILES = [
+    "README.md",
+    "产品-通用组件.md",
+    "产品-js使用说明.md",
+    "业务组件应用清单.md",
+    "front-aliases.md",
+    "java-ui-crossref.md",
+    "页面设计方案.md",
+]
 
 
 def available_packs() -> list[str]:
@@ -168,13 +181,16 @@ def detect_layout_and_paths(
     if layout_arg:
         layout = layout_arg
     elif backend_path and frontend_path:
-        layout = "multi-repo" if (backend_path.startswith("..") or frontend_path.startswith("..") or Path(backend_path).is_absolute() or Path(frontend_path).is_absolute()) else "fullstack"
+        layout = (
+            "multi-repo"
+            if (backend_path.startswith("..") or frontend_path.startswith("..") or Path(backend_path).is_absolute() or Path(frontend_path).is_absolute())
+            else "fullstack"
+        )
     elif backend_path:
         layout = "backend-only"
     elif frontend_path:
         layout = "frontend-only"
     else:
-        # 自动探测目标目录结构
         detected_be = next((d for d in ("backend", "server", "api", "service") if (target / d).is_dir()), "")
         detected_fe = next((d for d in ("frontend", "web", "ui", "client", "app") if (target / d).is_dir()), "")
         if detected_be and detected_fe:
@@ -186,7 +202,6 @@ def detect_layout_and_paths(
         else:
             layout = "fullstack"
 
-    # 补全默认路径
     if layout == "backend-only" and not backend_path:
         backend_path = "."
     elif layout == "frontend-only" and not frontend_path:
@@ -209,6 +224,7 @@ def copy_template_skeleton(
     frontend_path: str,
     tools: list[str],
     packs: list[str],
+    nja_source: str,
     force: bool,
 ) -> list[str]:
     created: list[str] = []
@@ -228,6 +244,7 @@ def copy_template_skeleton(
             .replace("{{FRONTEND_PATH}}", frontend_path)
             .replace("{{ENABLED_TOOLS_YAML}}", tools_yaml)
             .replace("{{ENABLED_PACKS_YAML}}", packs_yaml)
+            .replace("{{NJA_SOURCE_ROOT}}", nja_source)
         )
         profile_dest.write_text(content, encoding="utf-8")
         created.append(str(profile_dest.relative_to(target)))
@@ -244,6 +261,176 @@ def copy_template_skeleton(
             created.append(str(rel))
 
     return created
+
+
+def prune_empty_parents(path: Path, stop_at: Path) -> None:
+    cur = path.parent
+    stop_resolved = stop_at.resolve()
+    while cur.resolve() != stop_resolved:
+        try:
+            if cur.exists() and not any(cur.iterdir()):
+                cur.rmdir()
+                cur = cur.parent
+            else:
+                break
+        except OSError:
+            break
+
+
+def sync_nja_docs(target: Path, profile: dict[str, Any]) -> tuple[str, list[str], list[str], list[str]]:
+    """
+    若启用 nja-core 且配置了有效的 source_root（指向 nja-project-cursor-framework）：
+    按 enabled_submodules 精确裁剪同步所需文档至目标项目 docs/standards/nja/，
+    生成专属 INDEX.md 并维护托管清单，自动清理取消勾选的子模块文档。
+
+    返回: (effective_docs_root, synced_rels, pruned_rels, notes)
+    """
+    nja_dest = target / "docs" / "standards" / "nja"
+    manifest_path = nja_dest / ".managed-manifest"
+    synced: list[str] = []
+    pruned: list[str] = []
+    notes: list[str] = []
+
+    prev_manifest_files: set[Path] = set()
+    if manifest_path.exists():
+        for line in manifest_path.read_text(encoding="utf-8").splitlines():
+            rel = line.strip()
+            if rel:
+                prev_manifest_files.add((nja_dest / rel).resolve())
+
+    # 若未启用 nja-core，则清理之前托管同步的 docs/standards/nja/
+    if "nja-core" not in profile["enabled_packs"]:
+        for old_file in sorted(prev_manifest_files):
+            if old_file.is_file():
+                pruned.append(str(old_file.relative_to(target.resolve())))
+                old_file.unlink()
+                prune_empty_parents(old_file, target)
+        if manifest_path.exists():
+            manifest_path.unlink()
+            prune_empty_parents(manifest_path, target)
+        return "", synced, pruned, notes
+
+    nja_opts = profile["pack_options"].get("nja-core", {})
+    raw_source = (nja_opts.get("source_root") or nja_opts.get("docs_root") or "").strip()
+    enabled_subs = list(nja_opts.get("enabled_submodules", []))
+
+    source_dir: Path | None = None
+    if raw_source:
+        cand = Path(raw_source).expanduser()
+        if not cand.is_absolute():
+            cand = (target / cand).resolve()
+        else:
+            cand = cand.resolve()
+        if (cand / "docs" / "框架").is_dir():
+            source_dir = cand
+
+    # 场景 1：没有有效本地源仓库，但项目里已存在之前同步提交过的 docs/standards/nja/（如协作者拉仓场景）
+    if source_dir is None:
+        if (nja_dest / "INDEX.md").is_file():
+            notes.append("未检测到本地 nja-core.source_root，继续使用项目内已同步的 `docs/standards/nja/`。")
+            return "docs/standards/nja", synced, pruned, notes
+        fallback = raw_source or "docs/standards/nja"
+        if raw_source:
+            notes.append(f"提示：未在 `{raw_source}` 找到 `docs/框架/`，未能自动同步 NJA 文档（请检查 `nja-core.source_root` 路径）。")
+        else:
+            notes.append("提示：如需自动将 NJA 架构文档裁剪同步进项目内 `docs/standards/nja/`，请在 `project-profile.yaml` 配置 `pack_options.nja-core.source_root`。")
+        return fallback, synced, pruned, notes
+
+    # 场景 2：检测到合法的 nja-project-cursor-framework 源仓库 → 按勾选子模块裁剪拷贝
+    copy_plan: list[tuple[Path, Path, str]] = []  # (src, dest, category)
+    fw_docs = source_dir / "docs" / "框架"
+    spec_docs = source_dir / "docs" / "规范"
+
+    enabled_be_java = [s for s in enabled_subs if s in NJA_BACKEND_DOC_MAP]
+    if enabled_be_java:
+        for spec_name in ("架构分层与代码风格.md", "后端规范.md"):
+            src = spec_docs / spec_name
+            if src.is_file():
+                copy_plan.append((src, nja_dest / "backend" / spec_name, "backend-spec"))
+        for sub in enabled_be_java:
+            for fname in NJA_BACKEND_DOC_MAP[sub]:
+                src = fw_docs / fname
+                if src.is_file():
+                    copy_plan.append((src, nja_dest / "backend" / fname, f"backend:{sub}"))
+
+    if "vue2-ui" in enabled_subs:
+        ui_spec = spec_docs / "前端UI规范.md"
+        if ui_spec.is_file():
+            copy_plan.append((ui_spec, nja_dest / "frontend" / "前端UI规范.md", "frontend-spec"))
+        fe_src_root = fw_docs / "前端"
+        if fe_src_root.is_dir():
+            for fname in NJA_FRONTEND_CORE_FILES:
+                src = fe_src_root / fname
+                if src.is_file():
+                    copy_plan.append((src, nja_dest / "frontend" / fname, "frontend:vue2-ui"))
+            for subdir_name in ("components", "scenarios"):
+                sub_src = fe_src_root / subdir_name
+                if sub_src.is_dir():
+                    for src in sorted(sub_src.rglob("*.md")):
+                        rel_sub = src.relative_to(fe_src_root)
+                        copy_plan.append((src, nja_dest / "frontend" / rel_sub, f"frontend:vue2-ui/{subdir_name}"))
+
+    if "vue2-weboffice" in enabled_subs:
+        wo_src = fw_docs / "前端" / "产品-webOffice使用说明.md"
+        if wo_src.is_file():
+            copy_plan.append((wo_src, nja_dest / "frontend" / "产品-webOffice使用说明.md", "frontend:vue2-weboffice"))
+
+    # 执行拷贝并记录新托管清单
+    new_manifest_rel: list[str] = []
+    new_manifest_abs: set[Path] = set()
+    be_index_rows: list[str] = []
+    fe_index_rows: list[str] = []
+
+    for src, dest, cat in copy_plan:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+        rel_in_nja = str(dest.relative_to(nja_dest))
+        new_manifest_rel.append(rel_in_nja)
+        new_manifest_abs.add(dest.resolve())
+        synced.append(str(dest.relative_to(target.resolve())))
+        if cat.startswith("backend"):
+            be_index_rows.append(f"- `{rel_in_nja}`（{cat}）")
+        else:
+            fe_index_rows.append(f"- `{rel_in_nja}`（{cat}）")
+
+    # 生成裁剪后的项目内 INDEX.md
+    index_lines = [
+        MANAGED_MARKER,
+        "",
+        "# NJA 底层平台文档索引（本项目已裁剪版）",
+        "",
+        f"> 本目录由 `init-project.py --sync` 按 `project-profile.yaml` 的 `enabled_submodules` 裁剪同步生成（仅包含本项目实际启用的模块，不含 46M 指南与未启用模块）。",
+        f"> 已启用子模块：{', '.join(f'`{s}`' for s in enabled_subs) if enabled_subs else '（无）'}",
+        "",
+    ]
+    if be_index_rows:
+        index_lines.append("## 后端文档（公共 Jar / 公共方法 / 代码规范）")
+        index_lines.extend(be_index_rows)
+        index_lines.append("")
+    if fe_index_rows:
+        index_lines.append("## 前端文档（Vue 2 公共组件 / UI 规范）")
+        index_lines.extend(fe_index_rows)
+        index_lines.append("")
+    if not be_index_rows and not fe_index_rows:
+        index_lines.append("_当前未勾选任何可同步的 NJA 文档子模块。_")
+        index_lines.append("")
+
+    nja_dest.mkdir(parents=True, exist_ok=True)
+    index_path = nja_dest / "INDEX.md"
+    index_path.write_text("\n".join(index_lines), encoding="utf-8")
+    new_manifest_rel.append("INDEX.md")
+    new_manifest_abs.add(index_path.resolve())
+    synced.append(str(index_path.relative_to(target.resolve())))
+
+    # 清理之前同步但现已取消勾选的 NJA 文档
+    for old_file in sorted(prev_manifest_files - new_manifest_abs):
+        if old_file.is_file():
+            pruned.append(str(old_file.relative_to(target.resolve())))
+            old_file.unlink()
+            prune_empty_parents(old_file, target)
+
+    manifest_path.write_text("\n".join(sorted(set(new_manifest_rel))) + "\n", encoding="utf-8")
+    return "docs/standards/nja", synced, pruned, notes
 
 
 def is_placeholder_line(line: str) -> bool:
@@ -290,9 +477,8 @@ def extract_domain_digest(target: Path, max_lines: int = 45) -> str:
 
     if not extracted:
         return (
-            "> 当前 `docs/domain/` 尚未填充真实业务内容（冷启动阶段）。\n"
-            "> 首次介入任务时，请先扫描核心入口与业务实体，起草薄版 `docs/domain/glossary.md`、`invariants.md`、`journeys.md` 交给人确认；"
-            "之后每次更新 `docs/domain/` 并运行 `--sync`，业务精华会自动内联至此。"
+            "> 当前 `docs/domain/` 尚未填充真实业务内容（**冷启动阶段**）。\n"
+            "> 建议首次介入时先触发 **`ai-dev-onboard`（项目冷启动建档）**，由 AI 自动盘点公共 Jar/公共方法/公共组件与薄版业务骨架交给人确认，再运行 `--sync` 固化至此。"
         )
 
     if len(extracted) > max_lines:
@@ -306,19 +492,17 @@ def extract_custom_standards(doc_path: Path) -> str:
     if not doc_path.exists():
         return ""
     raw_lines = doc_path.read_text(encoding="utf-8").splitlines()
+    header_prefixes = ("| :---", "| 依赖", "| 类", "| 组件", "| 名称")
     meaningful_non_template = [
         l for l in raw_lines
-        if (l.strip().startswith("- ") or (l.strip().startswith("|") and not l.strip().startswith("| :---") and not l.strip().startswith("| 依赖") and not l.strip().startswith("| 类") and not l.strip().startswith("| 组件") and not l.strip().startswith("| 名称")))
+        if (l.strip().startswith("- ") or (l.strip().startswith("|") and not l.strip().startswith(header_prefixes)))
         and not is_placeholder_line(l)
     ]
     if not meaningful_non_template:
         return ""
-    # 去掉顶层 H1 与提示引用块，保留正文
     body_lines = []
     for l in raw_lines:
-        if l.startswith("# "):
-            continue
-        if l.startswith("> "):
+        if l.startswith("# ") or l.startswith("> "):
             continue
         if is_placeholder_line(l) and (l.strip().startswith("- ") or l.strip().startswith("|")):
             continue
@@ -351,7 +535,7 @@ def has_frontend_scope(profile: dict[str, Any], target: Path) -> bool:
     nja_subs = set(profile["pack_options"].get("nja-core", {}).get("enabled_submodules", []))
     if "vue3-ep" in packs:
         return True
-    if "nja-core" in packs and ("vue2-ui" in nja_subs):
+    if "nja-core" in packs and bool(nja_subs & NJA_FRONTEND_SUBMODULES):
         return True
     if profile["project"].get("frontend_path"):
         return True
@@ -368,7 +552,6 @@ def build_globs(subpath: str, patterns: list[str]) -> list[str]:
 
 
 def is_in_repo_subdir(target: Path, rel_path: str) -> Path | None:
-    """判断路径是否为目标仓库内部存在的子目录（非根目录 .，非外部路径）。"""
     p = (rel_path or "").strip().strip("/")
     if not p or p == "." or p.startswith("..") or Path(p).is_absolute():
         return None
@@ -380,7 +563,7 @@ def is_in_repo_subdir(target: Path, rel_path: str) -> Path | None:
     return candidate if candidate.is_dir() else None
 
 
-def render_backend_standards_body(profile: dict[str, Any], target: Path) -> str:
+def render_backend_standards_body(profile: dict[str, Any], target: Path, nja_docs_root: str) -> str:
     packs = profile["enabled_packs"]
     pack_opts = profile["pack_options"]
     sections: list[str] = [
@@ -392,12 +575,12 @@ def render_backend_standards_body(profile: dict[str, Any], target: Path) -> str:
 
     if "nja-core" in packs:
         nja_opts = pack_opts.get("nja-core", {})
-        docs_root = nja_opts.get("docs_root", ".cursor")
+        docs_root = nja_docs_root or "docs/standards/nja"
         enabled_subs = [s for s in nja_opts.get("enabled_submodules", []) if s in NJA_BACKEND_SUBMODULES]
         if not nja_opts.get("enabled_submodules") or enabled_subs:
             sub_str = ", ".join(f"`{s}`" for s in enabled_subs) if enabled_subs else "（请在 project-profile.yaml 中明确勾选）"
             sections.append("## 1. NJA 底层平台后端规范（已裁剪）")
-            sections.append(f"- **底层文档根路径**：`{docs_root}`")
+            sections.append(f"- **项目内 NJA 文档索引**：`{docs_root}/INDEX.md`")
             sections.append(f"- **本项目仅启用后端子模块**：{sub_str}（未勾选模块严禁引入或检查）")
             sections.append("")
             sections.append(read_text(PACKS_ROOT / "nja-core" / "backend-rules.md").replace("<docs_root>", docs_root))
@@ -413,14 +596,14 @@ def render_backend_standards_body(profile: dict[str, Any], target: Path) -> str:
     if custom_be:
         sections.append(custom_be)
     else:
-        sections.append("- 请在 `docs/standards/backend-common.md` 登记本项目自有的公共 Jar、工具类与基类，并执行 `--sync` 自动内联至此。")
+        sections.append("- 请通过 `ai-dev-onboard` 冷启动建档或在 `docs/standards/backend-common.md` 登记本项目自有的公共 Jar、工具类与基类，并执行 `--sync` 自动内联至此。")
         sections.append("- 编写新工具类或引入新依赖前，务必先搜索项目 `pom.xml` / `build.gradle` 与 `common` 模块确认是否已有现成能力。")
     sections.append("")
 
     return "\n".join(sections).strip() + "\n"
 
 
-def render_frontend_standards_body(profile: dict[str, Any], target: Path) -> str:
+def render_frontend_standards_body(profile: dict[str, Any], target: Path, nja_docs_root: str) -> str:
     packs = profile["enabled_packs"]
     pack_opts = profile["pack_options"]
     sections: list[str] = [
@@ -432,11 +615,11 @@ def render_frontend_standards_body(profile: dict[str, Any], target: Path) -> str
 
     if "nja-core" in packs:
         nja_opts = pack_opts.get("nja-core", {})
-        docs_root = nja_opts.get("docs_root", ".cursor")
+        docs_root = nja_docs_root or "docs/standards/nja"
         enabled_subs = set(nja_opts.get("enabled_submodules", []))
         if "vue2-ui" in enabled_subs:
             sections.append("## 1. NJA 前端公共组件规范（vue2-ui 已启用）")
-            sections.append(f"- **底层文档根路径**：`{docs_root}`")
+            sections.append(f"- **项目内 NJA 前端文档索引**：`{docs_root}/INDEX.md`、`{docs_root}/frontend/README.md`")
             sections.append("")
             sections.append(read_text(PACKS_ROOT / "nja-core" / "frontend-rules.md").replace("<docs_root>", docs_root))
             sections.append("")
@@ -451,7 +634,7 @@ def render_frontend_standards_body(profile: dict[str, Any], target: Path) -> str
     if custom_fe:
         sections.append(custom_fe)
     else:
-        sections.append("- 请在 `docs/standards/frontend-common.md` 登记本项目自有的公共组件（表格/表单/弹窗/字典/请求封装），并执行 `--sync` 自动内联至此。")
+        sections.append("- 请通过 `ai-dev-onboard` 冷启动建档或在 `docs/standards/frontend-common.md` 登记本项目自有的公共组件（表格/表单/弹窗/字典/请求封装），并执行 `--sync` 自动内联至此。")
         sections.append("- 新建组件前，务必先检索项目 `components/`、`composables/`、`utils/` 确认已有公共组件与方法。")
     sections.append("")
 
@@ -464,7 +647,6 @@ def render_core_body(
     tool_kind: str,
     local_nav_lines: list[str],
 ) -> str:
-    """生成自包含、零外链的常驻核心规范（内联协作总纲 + 分级卡点 + 业务本质摘要 + 禁用项）。"""
     proj = profile["project"]
     packs = profile["enabled_packs"]
     disabled = profile["disabled_features"]
@@ -475,7 +657,7 @@ def render_core_body(
         "",
         "## 1. 项目画像",
         f"- **项目名称**：{proj['name']}",
-        f"- **项目类型**：`{proj['type']}`（`legacy` 须先考古影响面 + 锁现状行为测试再改动；`new` 先立薄版 `docs/domain/`）",
+        f"- **项目类型**：`{proj['type']}`（`legacy` 建议先完成一次冷启动建档 `ai-dev-onboard`，并在改老逻辑前先考古影响面 + 锁现状行为；`new` 先立薄版 `docs/domain/`）",
         f"- **仓库结构**：`{proj.get('layout', 'fullstack')}`",
     ]
     if proj.get("backend_path"):
@@ -492,7 +674,7 @@ def render_core_body(
         "## 2. 活业务本质摘要（持续演进，先懂业务再给方案）",
         domain_digest,
         "",
-        "- 完整业务资产目录：`docs/domain/`（词汇、不变量、主链路）、`docs/adr/`（决策账本）、`docs/features|changes|bugfixes/`、`docs/standards/`（公共组件/方法/Jar）。",
+        "- 完整业务资产目录：`docs/domain/`（词汇、不变量、主链路）、`docs/adr/`（决策账本）、`docs/features|changes|bugfixes/`、`docs/standards/`（公共组件/方法/Jar 及裁剪后的底层文档）。",
         "",
         "## 3. 人机分工与五条铁律",
         "- **角色翻转**：AI 是「调研员 + 方案设计师 + 工程师 + 自检员」，必须**主动先查代码库与业务文档**、暴露冲突与风险、给出 **≥2 套方案对比与推荐** 供人评审裁决；禁止把思考负担甩给人，也禁止不调研就盲目写代码。",
@@ -529,7 +711,8 @@ def render_core_body(
 
 
 def build_workflow_units(profile: dict[str, Any]) -> list[dict[str, str]]:
-    """将五阶段工作流 + 独立评审角色 + 卡点模板 + verify-loop 编译为 4 个项目内自包含单元。"""
+    """将冷启动建档 + 五阶段工作流 + 独立评审角色 + 卡点模板 + verify-loop 编译为 5 个项目内自包含单元。"""
+    w00 = read_text(CORE_ROOT / "workflows" / "00-onboard-project.md")
     w01 = read_text(CORE_ROOT / "workflows" / "01-discover-and-propose.md")
     w02 = read_text(CORE_ROOT / "workflows" / "02-design-and-audit.md")
     w03 = read_text(CORE_ROOT / "workflows" / "03-plan-and-implement.md")
@@ -540,7 +723,6 @@ def build_workflow_units(profile: dict[str, Any]) -> list[dict[str, str]]:
     r_acc = read_text(CORE_ROOT / "reviewers" / "acceptance-verifier.md")
     checkpoints = read_text(CORE_ROOT / "human-checkpoints.md")
 
-    # 切分卡点 1 与 卡点 2/+1
     cp_parts = checkpoints.split("\n## 卡点 2：")
     cp1_section = cp_parts[0]
     cp2_section = "## 卡点 2：" + cp_parts[1] if len(cp_parts) > 1 else checkpoints
@@ -553,6 +735,12 @@ def build_workflow_units(profile: dict[str, Any]) -> list[dict[str, str]]:
             verify_extra += f"\n\n- **本项目登记的一键门禁脚本**：`{v_script}`（交付前必须实际执行并附输出摘要）。"
 
     return [
+        {
+            "id": "ai-dev-onboard",
+            "cursor_file": "30-workflow-onboard.mdc",
+            "description": "老项目首次冷启动建档或重新盘点项目：扫描后端公共 Jar/公共方法、前端公共组件生成 docs/standards/，并提炼薄版 docs/domain/ 业务骨架供人纠偏确认。",
+            "body": f"{w00}\n",
+        },
         {
             "id": "ai-dev-discover",
             "cursor_file": "31-workflow-discover.mdc",
@@ -603,7 +791,6 @@ def collect_managed_files(target: Path) -> set[Path]:
         if pattern_dir.exists():
             candidates.extend(p for p in pattern_dir.rglob("*") if p.is_file())
 
-    # 子目录中的 AGENTS.md（支持任意深度的同仓 monorepo，跳过重型构建目录）
     skip_dirs = {".git", "node_modules", "target", "dist", "build", ".venv", "__pycache__", ".idea"}
     base_depth = len(target.resolve().parts)
     for root, dirs, files in os.walk(target.resolve()):
@@ -628,36 +815,26 @@ def collect_managed_files(target: Path) -> set[Path]:
     return managed
 
 
-def prune_empty_parents(path: Path, stop_at: Path) -> None:
-    cur = path.parent
-    stop_resolved = stop_at.resolve()
-    while cur.resolve() != stop_resolved:
-        try:
-            if cur.exists() and not any(cur.iterdir()):
-                cur.rmdir()
-                cur = cur.parent
-            else:
-                break
-        except OSError:
-            break
-
-
-def sync_adapters(target: Path, profile: dict[str, Any]) -> tuple[list[str], list[str], list[str]]:
-    """根据 enabled_tools（四选一或选多）编译生成各工具专属原生文件，并安全清理已停用工具的托管文件。"""
+def sync_adapters(target: Path, profile: dict[str, Any]) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
+    """
+    先按需裁剪同步 NJA 文档（如启用 nja-core），再根据 enabled_tools 编译生成各工具专属原生文件，
+    并安全清理已停用工具/子模块的托管文件。
+    """
     tools = [t for t in profile["enabled_tools"] if t in VALID_TOOLS]
     if not tools:
         raise ValueError("project-profile.yaml 中未配置有效的 enabled_tools（请至少选择 antigravity / claude / codex / cursor 之一）。")
 
+    nja_docs_root, nja_synced, nja_pruned, notes = sync_nja_docs(target, profile)
+
     previously_managed = collect_managed_files(target)
     written: dict[Path, str] = {}
-    notes: list[str] = []
 
     proj = profile["project"]
     be_enabled = has_backend_scope(profile, target)
     fe_enabled = has_frontend_scope(profile, target)
 
-    be_body = render_backend_standards_body(profile, target) if be_enabled else ""
-    fe_body = render_frontend_standards_body(profile, target) if fe_enabled else ""
+    be_body = render_backend_standards_body(profile, target, nja_docs_root) if be_enabled else ""
+    fe_body = render_frontend_standards_body(profile, target, nja_docs_root) if fe_enabled else ""
     workflow_units = build_workflow_units(profile)
 
     be_globs = build_globs(
@@ -673,9 +850,9 @@ def sync_adapters(target: Path, profile: dict[str, Any]) -> tuple[list[str], lis
     if "cursor" in tools:
         cursor_nav: list[str] = []
         if be_enabled:
-            cursor_nav.append(f"- **后端编码规范（公共方法/Jar/安全）**：`.cursor/rules/10-backend-standards.mdc`（编辑后端代码时自动按路径触发）")
+            cursor_nav.append("- **后端编码规范（公共方法/Jar/安全）**：`.cursor/rules/10-backend-standards.mdc`（编辑后端代码时自动按路径触发）")
         if fe_enabled:
-            cursor_nav.append(f"- **前端编码规范（公共组件/封装/安全）**：`.cursor/rules/20-frontend-standards.mdc`（编辑前端代码时自动按路径触发）")
+            cursor_nav.append("- **前端编码规范（公共组件/封装/安全）**：`.cursor/rules/20-frontend-standards.mdc`（编辑前端代码时自动按路径触发）")
         for wf in workflow_units:
             cursor_nav.append(f"- **阶段工作流 `{wf['id']}`**：`.cursor/rules/{wf['cursor_file']}`（{wf['description']}）")
 
@@ -782,14 +959,12 @@ def sync_adapters(target: Path, profile: dict[str, Any]) -> tuple[list[str], lis
         core_md = render_core_body(profile, target, label, agent_nav)
         written[(target / "AGENTS.md").resolve()] = with_marker(core_md)
 
-    # 写入新文件
     updated_rels: list[str] = []
     for dest, content in sorted(written.items()):
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(content, encoding="utf-8")
         updated_rels.append(str(dest.relative_to(target.resolve())))
 
-    # 清理不再需要的托管文件（绝不触碰非框架托管的手写文件）
     pruned_rels: list[str] = []
     stale_files = sorted(previously_managed - set(written.keys()))
     for stale in stale_files:
@@ -801,12 +976,12 @@ def sync_adapters(target: Path, profile: dict[str, Any]) -> tuple[list[str], lis
         except OSError:
             pass
 
-    return updated_rels, pruned_rels, notes
+    return updated_rels, pruned_rels, nja_synced, nja_pruned, notes
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Personal AI-Dev Framework v1.1：按所选 AI 工具将裁剪后的规范编译进目标项目内部"
+        description="Personal AI-Dev Framework v1.2：按所选 AI 工具编译规则并按需裁剪同步 NJA 架构文档进目标项目"
     )
     parser.add_argument("--target", required=True, help="目标项目根目录路径")
     parser.add_argument("--name", help="项目名称（默认取目标目录名）")
@@ -829,7 +1004,12 @@ def main() -> int:
         default="",
         help=f"逗号分隔启用的 Pack 列表，可选：{', '.join(available_packs())}",
     )
-    parser.add_argument("--sync", action="store_true", help="根据已有 project-profile.yaml 与 docs/ 重新编译同步规则（自动清理已取消工具的托管文件）")
+    parser.add_argument(
+        "--nja-source",
+        default="",
+        help="可选：本机 nja-project-cursor-framework 源仓库路径，启用 nja-core 时自动裁剪同步勾选模块文档至 docs/standards/nja/",
+    )
+    parser.add_argument("--sync", action="store_true", help="根据已有 project-profile.yaml 与 docs/ 重新编译同步规则（自动清理停用文件）")
     parser.add_argument("--force", action="store_true", help="初始化时覆盖已存在的模板文件（谨慎使用）")
 
     args = parser.parse_args()
@@ -848,23 +1028,26 @@ def main() -> int:
                 print(f"[ERROR] 未知工具: {', '.join(unknown_t)}；可选: {', '.join(VALID_TOOLS)}", file=sys.stderr)
                 return 1
             profile["enabled_tools"] = chosen_tools
+        if args.nja_source:
+            profile["pack_options"].setdefault("nja-core", {})["source_root"] = args.nja_source
         try:
-            updated, pruned, notes = sync_adapters(target, profile)
+            updated, pruned, nja_synced, nja_pruned, notes = sync_adapters(target, profile)
         except ValueError as exc:
             print(f"[ERROR] {exc}", file=sys.stderr)
             return 1
         print(f"[OK] 已编译同步至 {target}（启用工具: {', '.join(profile['enabled_tools'])}）:")
         for f in updated:
             print(f"  * {f}")
-        if pruned:
-            print("已自动清理停用工具/旧托管文件:")
-            for f in pruned:
+        if nja_synced:
+            print(f"已裁剪同步 NJA 文档至 docs/standards/nja/（共 {len(nja_synced)} 个文件）")
+        if pruned or nja_pruned:
+            print("已自动清理停用工具/子模块的旧托管文件:")
+            for f in [*pruned, *nja_pruned]:
                 print(f"  - {f}")
         for note in notes:
             print(f"  ! {note}")
         return 0
 
-    # 初始化模式：强制明确选择工具（四选一或选多），杜绝默认混杂
     chosen_tools = [t.strip().lower() for t in args.tools.split(",") if t.strip()]
     if not chosen_tools:
         print(
@@ -877,7 +1060,6 @@ def main() -> int:
     if unknown_tools:
         print(f"[ERROR] 未知工具: {', '.join(unknown_tools)}；可选: {', '.join(VALID_TOOLS)}", file=sys.stderr)
         return 1
-    # 去重保序
     chosen_tools = list(dict.fromkeys(chosen_tools))
 
     valid_packs = set(available_packs())
@@ -892,12 +1074,12 @@ def main() -> int:
     )
     project_name = args.name or target.name
     created = copy_template_skeleton(
-        target, project_name, args.type, layout, backend_path, frontend_path, chosen_tools, chosen_packs, args.force
+        target, project_name, args.type, layout, backend_path, frontend_path, chosen_tools, chosen_packs, args.nja_source, args.force
     )
     profile = parse_profile(target / "project-profile.yaml")
-    updated, pruned, notes = sync_adapters(target, profile)
+    updated, pruned, nja_synced, nja_pruned, notes = sync_adapters(target, profile)
 
-    print(f"[OK] 已将 Personal AI-Dev Framework v1.1 接入项目: {target}")
+    print(f"[OK] 已将 Personal AI-Dev Framework v1.2 接入项目: {target}")
     print(f"     布局: {layout} | 后端: {backend_path or '(无)'} | 前端: {frontend_path or '(无)'} | 工具: {', '.join(chosen_tools)}")
     if created:
         print("新建骨架文档:")
@@ -908,17 +1090,22 @@ def main() -> int:
     print("已编译生成工具原生规范:")
     for f in updated:
         print(f"  * {f}")
-    if pruned:
+    if nja_synced:
+        print(f"已按勾选子模块裁剪同步 NJA 文档至 docs/standards/nja/（共 {len(nja_synced)} 个文件）")
+    if pruned or nja_pruned:
         print("已清理旧托管文件:")
-        for f in pruned:
+        for f in [*pruned, *nja_pruned]:
             print(f"  - {f}")
     for note in notes:
         print(f"  ! {note}")
     print("\n下一步建议：")
-    print(f"  1. 在 {target / 'docs/standards/'} 登记本项目前端公共组件、后端公共方法与公共 Jar")
-    print(f"  2. 检查并裁剪 {target / 'project-profile.yaml'} 中的 enabled_tools / enabled_submodules / disabled_features")
-    print(f"  3. 每次更新 project-profile.yaml、docs/domain/ 或 docs/standards/ 后，运行:")
-    print(f"     python3 {Path(__file__).resolve()} --target \"{target}\" --sync")
+    if args.type == "legacy":
+        print("  1. 在目标项目中让 AI 执行一次 `ai-dev-onboard`（老项目冷启动建档），自动盘点公共 Jar/公共方法/公共组件与薄版业务大脑")
+        print(f"  2. 核对 {target / 'project-profile.yaml'} 中的 enabled_submodules / disabled_features，确认后运行 --sync 固化")
+    else:
+        print(f"  1. 在 {target / 'docs/standards/'} 登记本项目前端公共组件、后端公共方法与公共 Jar，并填薄版 docs/domain/")
+        print(f"  2. 检查并裁剪 {target / 'project-profile.yaml'} 中的 enabled_tools / enabled_submodules / disabled_features")
+    print(f"  3. 同步命令: python3 {Path(__file__).resolve()} --target \"{target}\" --sync")
     return 0
 
 

@@ -12,7 +12,7 @@
 
 | Pack ID | 作用域 (`scope`) | 适用场景 | 可裁剪子能力示例 |
 | :--- | :--- | :--- | :--- |
-| `nja-core` | `fullstack`（拆分 `backend-rules.md` + `frontend-rules.md`） | 依赖公司 `nja-saas-core` 底层包的前后端项目 | `java-core`, `java-base`, `java-flow`, `java-todo`, `java-message`, `java-fs`, `java-print`, `java-security`, `java-ai`, `vue2-ui`, `liquibase`, `zentao` |
+| `nja-core` | `fullstack`（拆分 `backend-rules.md` + `frontend-rules.md`；支持自动裁剪同步文档至 `docs/standards/nja/`） | 依赖公司 `nja-saas-core` 底层包的前后端项目 | `java-core`, `java-base`, `java-flow`, `java-todo`, `java-message`, `java-fs`, `java-print`, `java-security`, `java-ai`, `java-pre-review`, `vue2-ui`, `vue2-weboffice`, `liquibase`, `zentao` |
 | `springboot-mp` | `backend` | Spring Boot 3 + MyBatis-Plus 独立后端项目 | `three-tier`, `security-baseline`, `unit-tdd` |
 | `vue3-ep` | `frontend` | Vue 3 + Element Plus + Vite 前端项目 | `sfc-discipline`, `frontend-security`, `prototype-contract`, `vitest-coverage` |
 | `verify-loop` | `verify` | ECC 风格六阶段自动化验证门禁 + 浏览器 E2E 巡检 | `build`, `typecheck`, `lint`, `test-coverage`, `security-scan`, `browser-e2e` |

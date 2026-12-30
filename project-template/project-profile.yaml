@@ -5,7 +5,7 @@ framework_root: "{{FRAMEWORK_ROOT}}"
 
 project:
   name: "{{PROJECT_NAME}}"
-  # new（新项目/绿地） | legacy（老项目/存量演进，启用先考古+锁现状流程）
+  # new（新项目/绿地） | legacy（老项目/存量演进，建议首次接入后执行一次冷启动建档 ai-dev-onboard）
   type: "{{PROJECT_TYPE}}"
   # fullstack（前后端同仓） | backend-only（纯后端） | frontend-only（纯前端） | multi-repo（多仓/三仓）
   layout: "{{PROJECT_LAYOUT}}"
@@ -35,9 +35,10 @@ disabled_features:
 # 针对已启用 Pack 的精细子模块开关
 pack_options:
   nja-core:
-    # 指向团队原始 nja-project-cursor-framework 文档仓库路径（项目内相对路径或本机绝对路径）
-    docs_root: ".cursor"
-    # 按本项目实际用到的底层能力勾选，未勾选的一律忽略
+    # 指向本机 nja-project-cursor-framework 源仓库路径；填写后 --sync 会自动把勾选子模块的文档裁剪同步至项目内 docs/standards/nja/
+    # 同步并提交 Git 后，其他协作者即使本机没有该源仓库也可直接使用项目内的 docs/standards/nja/
+    source_root: "{{NJA_SOURCE_ROOT}}"
+    # 按本项目实际用到的底层能力勾选，未勾选的一律不同步、不加载、不强检
     enabled_submodules:
       - java-core
       - java-base
@@ -48,7 +49,9 @@ pack_options:
       # - java-print
       # - java-security
       # - java-ai
+      # - java-pre-review
       # - vue2-ui
+      # - vue2-weboffice
       # - liquibase
       # - zentao
   verify-loop:
