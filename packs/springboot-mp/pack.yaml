@@ -1,0 +1,12 @@
+id: springboot-mp
+name: Spring Boot 3 + MyBatis-Plus 后端工程与安全包
+version: 1.0.0
+description: 提炼自 ECC 实战项目的 Java / Spring Boot 3 + MyBatis-Plus 规范、分层边界与安全一票否决红线。
+
+submodules:
+  three-tier:
+    label: 严格三层架构（controller / service(+impl) / mapper / entity / dto）与无环依赖
+  security-baseline:
+    label: 参数化 SQL、最小权限、敏感信息防泄漏、审批防自审等安全红线
+  unit-tdd:
+    label: 核心业务规则 JUnit 5 + Mockito 行为测试（覆盖主流程与异常分支）

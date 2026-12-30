@@ -1,0 +1,14 @@
+id: vue3-ep
+name: Vue 3 + Element Plus 前端工程包
+version: 1.0.0
+description: Vue 3 + TypeScript + Element Plus + Vite 的组件拆分、前端安全与契约校验规范。
+
+submodules:
+  sfc-discipline:
+    label: 单文件组件大小控制、逻辑抽离 composable、严格 TypeScript 类型
+  frontend-security:
+    label: 禁未净化 v-html、禁敏感令牌落 localStorage、离线无外链校验
+  prototype-contract:
+    label: 以高保真原型或设计契约为界面基准
+  vitest-coverage:
+    label: Vitest 单元测试与核心交互覆盖

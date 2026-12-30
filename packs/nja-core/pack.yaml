@@ -1,0 +1,46 @@
+id: nja-core
+name: NJA 底层平台能力包（模块化按需裁剪）
+version: 1.0.0
+description: >
+  适配依赖 nja-saas-core 2.0 及前端 common_module 的项目。
+  支持在 project-profile.yaml 中按子模块精细启用/禁用，彻底告别“没用到某个模块却被强制检查”的负担。
+
+# 可选：指向团队原始 nja-project-cursor-framework 文档仓库路径（绝对路径或项目内相对路径如 .cursor）
+default_docs_root: .cursor
+
+# 项目在 project-profile.yaml 中可按需开启的子能力
+submodules:
+  java-core:
+    label: 会话、字典、序列号、LogUtil（nja-saas-core）
+    registry_ids: [java.nja-saas-core]
+  java-base:
+    label: 基础 REST、登录、组织树、附件 CRUD（nja-saas-core-base）
+    registry_ids: [java.nja-saas-core-base]
+  java-flow:
+    label: 工作流申请与审批（FlowUtil / 12870 请假模板）
+    registry_ids: [java.nja-saas-core-flow]
+  java-todo:
+    label: 首页/门户聚合待办（nja-saas-core-todo，勿与业务审批待办混淆）
+    registry_ids: [java.nja-saas-core-todo]
+  java-message:
+    label: 站内消息与短信（nja-saas-core-message）
+    registry_ids: [java.nja-saas-core-message]
+  java-fs:
+    label: 文件存储（nja-saas-core-fs）
+    registry_ids: [java.nja-saas-core-fs]
+  java-print:
+    label: 打印件（nja-saas-core-print）
+    registry_ids: [java.nja-saas-core-print]
+  java-security:
+    label: 数据安全（nja-saas-core-security）
+    registry_ids: [java.nja-saas-core-security]
+  java-ai:
+    label: AI OCR / 字段提取 / MCP
+    registry_ids: [java.nja-saas-ai-ocr, java.nja-saas-ai-field-extract, java.nja-saas-ai-mcp]
+  vue2-ui:
+    label: Vue 2 + Element UI + main-body / setSearch / compTable 通用组件
+    registry_ids: [ui.*]
+  liquibase:
+    label: Liquibase 脚本生成与基线 DDL 同步
+  zentao:
+    label: 禅道需求拉取集成

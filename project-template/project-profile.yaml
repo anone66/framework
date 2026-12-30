@@ -1,0 +1,45 @@
+# 项目能力裁剪清单（project-profile.yaml）
+# 修改本文件后，运行 init-project.py --target <项目目录> --sync 即可同步更新四端入口。
+
+framework_root: "{{FRAMEWORK_ROOT}}"
+
+project:
+  name: "{{PROJECT_NAME}}"
+  # new（新项目/绿地） | legacy（老项目/存量演进，启用先考古+锁现状流程）
+  type: "{{PROJECT_TYPE}}"
+  # 单仓可留空；若前后端分目录/三仓，在此标明路径便于 AI 精准定位
+  backend_path: ""
+  frontend_path: ""
+
+# 仅加载这里启用的 Pack；未列出的 Pack 不会进入 AI 上下文，也不做强制检查
+enabled_packs:
+{{ENABLED_PACKS_YAML}}
+
+# 显式禁用的规范或能力（即使被旧文档提到也严禁 AI 强行套用）
+disabled_features:
+  # - "不强制使用 Liquibase 第 12 章"
+  # - "不接入禅道拉取"
+  # - "不做打印与导出组件"
+
+# 针对已启用 Pack 的精细子模块开关
+pack_options:
+  nja-core:
+    # 指向团队原始 nja-project-cursor-framework 仓库路径（如项目内 .cursor 或本机绝对路径）
+    docs_root: ".cursor"
+    # 按本项目实际用到的底层能力勾选，未勾选的一律忽略
+    enabled_submodules:
+      - java-core
+      - java-base
+      # - java-flow
+      # - java-todo
+      # - java-message
+      # - java-fs
+      # - java-print
+      # - java-security
+      # - java-ai
+      # - vue2-ui
+      # - liquibase
+      # - zentao
+  verify-loop:
+    # 若项目已有一键门禁脚本，在此登记路径（如 scripts/verify-all.sh）
+    verify_script: ""
